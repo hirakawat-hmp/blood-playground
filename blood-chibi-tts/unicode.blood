@@ -55,8 +55,10 @@ fn string_of(chars: [u32]) -> str {
 
 /// 全角の英数字、半角のカナ、㌔ のような記号などを、ふつうの文字にそろえる
 fn Unicode.nfkc(n: Unicode, text: str) -> str {
+    let plain = scalars(text)
+    if already_plain(plain) { return text.clone() }
     let d: Vec<u32> = []
-    for c in scalars(text) {
+    for c in plain {
         if c >= 0xac00u32 && c < 0xd7a4u32 {
             let s = c - 0xac00u32
             d.push(0x1100u32 + s / 588u32)
@@ -92,6 +94,14 @@ fn Unicode.nfkc(n: Unicode, text: str) -> str {
         out.push(d[i])
     }
     string_of(out)
+}
+
+/// ASCII、ひらがな、カタカナ、漢字だけなら、正規化しても変わらない
+priv fn already_plain(text: [u32]) -> bool {
+    for c in text {
+        if !(c < 0x80u32 || c >= 0x4e00u32 && c <= 0x9fffu32 || c >= 0x3041u32 && c <= 0x3096u32 || c >= 0x30a1u32 && c <= 0x30fcu32) { return false }
+    }
+    true
 }
 
 /// c を、前にある基底文字 out[starter] と合わせられれば合わせる

@@ -22,11 +22,10 @@ pub struct Spoken {
     durations: Vec<u64>
 }
 
-/// folder には、bench/chibi-tts の make.sh が作る models/ と同じ名前のファイルを置く
-pub fn Speaker.open(folder: str, p: Precision) -> Speaker needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, BadModel, BadInput } {
-    let reader = Reader.open("$folder/chibi-yomi-int4.gguf", p)?
-    reader.add_dictionary(std.sys.Fs.read_text("$folder/words.tsv")?)?
-    Speaker { model: Model.open("$folder/chibi-tts-int4.gguf", p)?, reader: move reader }
+/// 声のモデル、読みのモデル、辞書のファイルを、並列で読み込む
+pub fn Speaker.open(tts: str, yomi: str, dictionaries: [str], p: Precision) -> Speaker needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, BadModel, BadInput } {
+    let (model, reader) = all { Model.open(tts, p)?, Reader.open(yomi, dictionaries, p)? }
+    Speaker { model: move model, reader: move reader }
 }
 
 /// 1 文を、合成する単位にする。読める音がなければ空
