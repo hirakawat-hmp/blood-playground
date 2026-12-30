@@ -1,0 +1,10 @@
+[package]
+name = "rust-irodori-tts"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+unicode-normalization = "0.1.26"
+unicode-general-category = "1"

@@ -15,12 +15,14 @@
 | --- | --- | --- |
 | [blood-chibi-tts](blood-chibi-tts) | Blood | 日本語音声合成モデル [chibi-tts](https://github.com/simulacra-inc/chibi-tts) の推論を一から書いたもの |
 | [rust-chibi-tts](rust-chibi-tts) | Rust | 同じものの Rust 版 |
+| [rust-irodori-tts](rust-irodori-tts) | Rust | 日本語音声合成モデル [Irodori-TTS](https://github.com/Aratako/Irodori-TTS) の推論を CPU 向けに一から書いたもの |
 
 複数のプロトタイプを同じ条件で照合、計測する道具は、プロトタイプと分けて `bench/` に置く。
 
 | ディレクトリ | 対象 |
 | --- | --- |
 | [bench/chibi-tts](bench/chibi-tts) | `blood-chibi-tts` と `rust-chibi-tts` を本家と比べる |
+| [bench/irodori-tts](bench/irodori-tts) | `rust-irodori-tts` を公式、irodori-cpu と比べる |
 
 ## 構成
 
