@@ -1,0 +1,437 @@
+namespace blood_chibi_tts
+
+// 行列の掛け算。右の行列は、小数なら 16 列、整数なら 32 列ごとの帯に並べ替えておき、
+// 左の行列を 6 行ずつ掛ける。帯の 1 列分がレジスターに収まるので、途中の和をメモリに書かずに済む。
+
+/// 右の行列を 16 列ごとの帯 [帯, inner, 16] に並べたもの。端の列は 0 で埋める
+pub struct Panels {
+    inner: u64
+    columns: u64
+    values: Vec<f32>
+}
+
+/// out[6, 16] = a[6, inner] · panel[inner, 16]。a の行は stride おきに並ぶ
+@inline(never)
+priv fn float_six(a: [f32], stride: u64, panel: [f32], inner: u64, mut out: [f32]) {
+    let panel = panel[0..inner * 16]
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let s00 = zero
+    let s01 = zero
+    let s10 = zero
+    let s11 = zero
+    let s20 = zero
+    let s21 = zero
+    let s30 = zero
+    let s31 = zero
+    let s40 = zero
+    let s41 = zero
+    let s50 = zero
+    let s51 = zero
+    let r0 = a[stride * 0..stride * 0 + inner]
+    let r1 = a[stride * 1..stride * 1 + inner]
+    let r2 = a[stride * 2..stride * 2 + inner]
+    let r3 = a[stride * 3..stride * 3 + inner]
+    let r4 = a[stride * 4..stride * 4 + inner]
+    let r5 = a[stride * 5..stride * 5 + inner]
+    for i in 0..inner {
+        let w0 = std.simd.f32x8.load_slice(panel, i * 16)
+        let w1 = std.simd.f32x8.load_slice(panel, i * 16 + 8)
+        let x0 = std.simd.f32x8.splat(r0[i])
+        s00 = std.simd.f32x8.fma(x0, w0, s00)
+        s01 = std.simd.f32x8.fma(x0, w1, s01)
+        let x1 = std.simd.f32x8.splat(r1[i])
+        s10 = std.simd.f32x8.fma(x1, w0, s10)
+        s11 = std.simd.f32x8.fma(x1, w1, s11)
+        let x2 = std.simd.f32x8.splat(r2[i])
+        s20 = std.simd.f32x8.fma(x2, w0, s20)
+        s21 = std.simd.f32x8.fma(x2, w1, s21)
+        let x3 = std.simd.f32x8.splat(r3[i])
+        s30 = std.simd.f32x8.fma(x3, w0, s30)
+        s31 = std.simd.f32x8.fma(x3, w1, s31)
+        let x4 = std.simd.f32x8.splat(r4[i])
+        s40 = std.simd.f32x8.fma(x4, w0, s40)
+        s41 = std.simd.f32x8.fma(x4, w1, s41)
+        let x5 = std.simd.f32x8.splat(r5[i])
+        s50 = std.simd.f32x8.fma(x5, w0, s50)
+        s51 = std.simd.f32x8.fma(x5, w1, s51)
+    }
+    std.simd.f32x8.store_slice(s00, mut out, 0)
+    std.simd.f32x8.store_slice(s01, mut out, 8)
+    std.simd.f32x8.store_slice(s10, mut out, 16)
+    std.simd.f32x8.store_slice(s11, mut out, 24)
+    std.simd.f32x8.store_slice(s20, mut out, 32)
+    std.simd.f32x8.store_slice(s21, mut out, 40)
+    std.simd.f32x8.store_slice(s30, mut out, 48)
+    std.simd.f32x8.store_slice(s31, mut out, 56)
+    std.simd.f32x8.store_slice(s40, mut out, 64)
+    std.simd.f32x8.store_slice(s41, mut out, 72)
+    std.simd.f32x8.store_slice(s50, mut out, 80)
+    std.simd.f32x8.store_slice(s51, mut out, 88)
+}
+
+/// out[1, 16] = a[1, inner] · panel[inner, 16]。a の行は stride おきに並ぶ
+@inline(never)
+priv fn float_one(a: [f32], stride: u64, panel: [f32], inner: u64, mut out: [f32]) {
+    let panel = panel[0..inner * 16]
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let s00 = zero
+    let s01 = zero
+    let r0 = a[stride * 0..stride * 0 + inner]
+    for i in 0..inner {
+        let w0 = std.simd.f32x8.load_slice(panel, i * 16)
+        let w1 = std.simd.f32x8.load_slice(panel, i * 16 + 8)
+        let x0 = std.simd.f32x8.splat(r0[i])
+        s00 = std.simd.f32x8.fma(x0, w0, s00)
+        s01 = std.simd.f32x8.fma(x0, w1, s01)
+    }
+    std.simd.f32x8.store_slice(s00, mut out, 0)
+    std.simd.f32x8.store_slice(s01, mut out, 8)
+}
+
+fn Panels.empty(inner: u64, columns: u64) -> Panels {
+    Panels { inner, columns, values: Vec.filled<f32>((columns + 15) / 16 * 16 * inner, 0.0f32) }
+}
+
+/// y[rows, columns] = a[rows, inner] · p。a と y の行は、それぞれの stride おきに並ぶ
+fn Panels.multiply(p: Panels, a: [f32], a_stride: u64, rows: u64, mut y: [f32], y_stride: u64) {
+    let out = [0.0f32; 96]
+    let r = 0u64
+    while r < rows {
+        let n = if rows - r >= 6 { 6u64 } else { 1u64 }
+        for b in 0..(p.columns + 15) / 16 {
+            let panel = p.values.view_of()[b * 16 * p.inner..(b + 1) * 16 * p.inner]
+            if n == 6 {
+                float_six(a[r * a_stride..], a_stride, panel, p.inner, mut out)
+            } else {
+                float_one(a[r * a_stride..], a_stride, panel, p.inner, mut out)
+            }
+            let width = std.num.min(16u64, p.columns - b * 16)
+            for k in 0..n {
+                let at = (r + k) * y_stride + b * 16
+                let _ = std.slice.copy_from(mut y[at..at + width], out[k * 16..k * 16 + width])
+            }
+        }
+        r = r + n
+    }
+}
+
+@inline(always)
+priv fn four(x: [u8], at: u64) -> simd<u8, 64> {
+    let v = x[at..at + 4]
+    let a = v[0]
+    let b = v[1]
+    let c = v[2]
+    let d = v[3]
+    std.simd.u8x64.from_array([
+        a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d,
+        a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d,
+        a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d,
+        a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d,
+    ])
+}
+
+/// out[6, 32] = a[6, inner] · panel[inner / 4, 32, 4]。a の行は stride おきに並ぶ
+@inline(never)
+priv fn integer_six(a: [u8], stride: u64, panel: [i8], inner: u64, mut out: [i32]) {
+    // 長さをそろえて切り出しておくと、ループの中の添字の確認が消える
+    let groups = inner / 4
+    let panel = panel[0..groups * 128]
+    let zero = std.simd.i32x16.splat(0i32)
+    let s00 = zero
+    let s01 = zero
+    let s10 = zero
+    let s11 = zero
+    let s20 = zero
+    let s21 = zero
+    let s30 = zero
+    let s31 = zero
+    let s40 = zero
+    let s41 = zero
+    let s50 = zero
+    let s51 = zero
+    let r0 = a[stride * 0..stride * 0 + groups * 4]
+    let r1 = a[stride * 1..stride * 1 + groups * 4]
+    let r2 = a[stride * 2..stride * 2 + groups * 4]
+    let r3 = a[stride * 3..stride * 3 + groups * 4]
+    let r4 = a[stride * 4..stride * 4 + groups * 4]
+    let r5 = a[stride * 5..stride * 5 + groups * 4]
+    for g in 0..groups {
+        let w0 = std.simd.i8x64.load_slice(panel, g * 128)
+        let w1 = std.simd.i8x64.load_slice(panel, g * 128 + 64)
+        let x0 = four(r0, g * 4)
+        s00 = std.simd.u8x64.usdot(s00, x0, w0)
+        s01 = std.simd.u8x64.usdot(s01, x0, w1)
+        let x1 = four(r1, g * 4)
+        s10 = std.simd.u8x64.usdot(s10, x1, w0)
+        s11 = std.simd.u8x64.usdot(s11, x1, w1)
+        let x2 = four(r2, g * 4)
+        s20 = std.simd.u8x64.usdot(s20, x2, w0)
+        s21 = std.simd.u8x64.usdot(s21, x2, w1)
+        let x3 = four(r3, g * 4)
+        s30 = std.simd.u8x64.usdot(s30, x3, w0)
+        s31 = std.simd.u8x64.usdot(s31, x3, w1)
+        let x4 = four(r4, g * 4)
+        s40 = std.simd.u8x64.usdot(s40, x4, w0)
+        s41 = std.simd.u8x64.usdot(s41, x4, w1)
+        let x5 = four(r5, g * 4)
+        s50 = std.simd.u8x64.usdot(s50, x5, w0)
+        s51 = std.simd.u8x64.usdot(s51, x5, w1)
+    }
+    std.simd.i32x16.store_slice(s00, mut out, 0)
+    std.simd.i32x16.store_slice(s01, mut out, 16)
+    std.simd.i32x16.store_slice(s10, mut out, 32)
+    std.simd.i32x16.store_slice(s11, mut out, 48)
+    std.simd.i32x16.store_slice(s20, mut out, 64)
+    std.simd.i32x16.store_slice(s21, mut out, 80)
+    std.simd.i32x16.store_slice(s30, mut out, 96)
+    std.simd.i32x16.store_slice(s31, mut out, 112)
+    std.simd.i32x16.store_slice(s40, mut out, 128)
+    std.simd.i32x16.store_slice(s41, mut out, 144)
+    std.simd.i32x16.store_slice(s50, mut out, 160)
+    std.simd.i32x16.store_slice(s51, mut out, 176)
+}
+
+/// out[1, 32] = a[1, inner] · panel[inner / 4, 32, 4]。a の行は stride おきに並ぶ
+@inline(never)
+priv fn integer_one(a: [u8], stride: u64, panel: [i8], inner: u64, mut out: [i32]) {
+    // 長さをそろえて切り出しておくと、ループの中の添字の確認が消える
+    let groups = inner / 4
+    let panel = panel[0..groups * 128]
+    let zero = std.simd.i32x16.splat(0i32)
+    let s00 = zero
+    let s01 = zero
+    let r0 = a[stride * 0..stride * 0 + groups * 4]
+    for g in 0..groups {
+        let w0 = std.simd.i8x64.load_slice(panel, g * 128)
+        let w1 = std.simd.i8x64.load_slice(panel, g * 128 + 64)
+        let x0 = four(r0, g * 4)
+        s00 = std.simd.u8x64.usdot(s00, x0, w0)
+        s01 = std.simd.u8x64.usdot(s01, x0, w1)
+    }
+    std.simd.i32x16.store_slice(s00, mut out, 0)
+    std.simd.i32x16.store_slice(s01, mut out, 16)
+}
+
+/// 8 ビットに丸めた行列の転置。y = scale * (入力の刻み * 整数の和) + 入力の最小値 * sums + bias
+struct Rounded {
+    inputs: u64
+    /// 32 の倍数
+    outputs: u64
+    /// [帯, inputs / 4, 32, 4]
+    values: Vec<i8>
+    scale: Vec<f32>
+    sums: Vec<f32>
+}
+
+fn Rounded.empty(inputs: u64, outputs: u64) -> Rounded {
+    Rounded {
+        inputs, outputs, values: Vec.filled<i8>(outputs * inputs, 0i8),
+        scale: Vec.filled<f32>(outputs, 0.0f32), sums: Vec.filled<f32>(outputs, 0.0f32),
+    }
+}
+
+/// 出力 o に掛ける値を入れる。values に直接書くと添字の確認が残るので、帯ごとに切り出す
+fn Rounded.set(mut w: Rounded, o: u64, row: [f32]) {
+    let largest = largest_size(row)
+    let step = if largest > 0.0f32 { largest / 127.0f32 } else { 1.0f32 }
+    let n = w.inputs
+    let sum = set_column(row, 1.0f32 / step, mut w.values[o / 32 * 32 * n..(o / 32 + 1) * 32 * n], o % 32)
+    w.scale[o] = step
+    w.sums[o] = step * sum.to_f32()
+}
+
+priv fn largest_size(x: [f32]) -> f32 {
+    let most = std.simd.f32x8.splat(0.0f32)
+    let n = x.len() / 8 * 8
+    for i in 0..n / 8 { most = std.simd.f32x8.max(most, std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, i * 8))) }
+    let largest = std.simd.f32x8.reduce_max(most)
+    for v in x[n..x.len()] { largest = std.f32.max(largest, std.f32.abs(v)) }
+    largest
+}
+
+priv fn set_column(row: [f32], inverse: f32, mut panel: [i8], column: u64) -> i32 {
+    let sum = 0i32
+    for g in 0..row.len() / 4 {
+        let from = row[g * 4..g * 4 + 4]
+        let at = g * 128 + column * 4
+        for i in 0..4 {
+            let q = (from[i] * inverse + ROUND).to_bits().to_i8()
+            sum = sum + q.to_i32()
+            panel[at + i] = q
+        }
+    }
+    sum
+}
+
+enum Kernel {
+    Exact(Panels),
+    Rounded(Rounded),
+}
+
+/// 重み [outputs, inputs] とバイアス
+pub struct Linear {
+    inputs: u64
+    outputs: u64
+    kernel: Kernel
+    bias: Vec<f32>
+}
+
+fn Linear.exact(weight: [f32], move bias: Vec<f32>, inputs: u64) -> Linear {
+    let outputs = bias.len()
+    let p = Panels.empty(inputs, outputs)
+    for o in 0..outputs {
+        for i in 0..inputs {
+            p.values[o / 16 * 16 * inputs + i * 16 + o % 16] = weight[o * inputs + i]
+        }
+    }
+    Linear { inputs, outputs, kernel: .Exact(move p), bias: move bias }
+}
+
+/// 整数で計算できる形(出力が 32 の倍数、入力が 4 の倍数)なら、重みを出力ごとに 8 ビットへ丸める
+fn Linear.rounded(weight: [f32], move bias: Vec<f32>, inputs: u64) -> Linear {
+    let outputs = bias.len()
+    if outputs % 32 != 0 || inputs % 4 != 0 {
+        return Linear.exact(weight, move bias, inputs)
+    }
+    let w = Rounded.empty(inputs, outputs)
+    for o in 0..outputs { w.set(o, weight[o * inputs..(o + 1) * inputs]) }
+    Linear { inputs, outputs, kernel: .Rounded(move w), bias: move bias }
+}
+
+/// y[rows, outputs] = x[rows, inputs] · 重みの転置 + bias
+fn Linear.apply(l: Linear, x: [f32], rows: u64) -> Vec<f32> {
+    let y = Vec.filled<f32>(rows * l.outputs, 0.0f32)
+    match l.kernel {
+        .Exact(p) => {
+            p.multiply(x, l.inputs, rows, mut y, l.outputs)
+            for r in 0..rows {
+                add(mut y[r * l.outputs..(r + 1) * l.outputs], l.bias)
+            }
+        }
+        .Rounded(w) => w.multiply(x, l.inputs, rows, l.bias, mut y, l.outputs),
+    }
+    y
+}
+
+/// y[rows, outputs] = x[rows, inputs] · w + bias。x と y の行は、それぞれの stride おきに並ぶ
+fn Rounded.multiply(w: Rounded, x: [f32], x_stride: u64, rows: u64, bias: [f32], mut y: [f32], y_stride: u64) {
+    let a = Vec.filled<u8>(6 * w.inputs, 0u8)
+    let step = [0.0f32; 6]
+    let low = [0.0f32; 6]
+    let out = [0i32; 192]
+    let r = 0u64
+    while r < rows {
+        let n = if rows - r >= 6 { 6u64 } else { 1u64 }
+        for k in 0..n {
+            let from = (r + k) * x_stride
+            let (s, m) = round_row(x[from..from + w.inputs], mut a[k * w.inputs..(k + 1) * w.inputs])
+            step[k] = s
+            low[k] = m
+        }
+        for b in 0..w.outputs / 32 {
+            w.sums_of(a, b, n, mut out)
+            for k in 0..n {
+                let at = (r + k) * y_stride + b * 32
+                finish(
+                    out[k * 32..k * 32 + 32], step[k], low[k],
+                    w.scale.view_of()[b * 32..b * 32 + 32], w.sums.view_of()[b * 32..b * 32 + 32], bias[b * 32..b * 32 + 32],
+                    mut y[at..at + 32],
+                )
+            }
+        }
+        r = r + n
+    }
+}
+
+/// 帯 b の整数の和 [rows, 32]。rows は 6 か 1
+fn Rounded.sums_of(w: Rounded, a: [u8], b: u64, rows: u64, mut out: [i32]) {
+    let panel = w.values.view_of()[b * 32 * w.inputs..(b + 1) * 32 * w.inputs]
+    if rows == 6 {
+        integer_six(a, w.inputs, panel, w.inputs, mut out)
+    } else {
+        integer_one(a, w.inputs, panel, w.inputs, mut out)
+    }
+}
+
+@inline(always)
+priv fn finish(sum: [i32], step: f32, low: f32, scale: [f32], sums: [f32], bias: [f32], mut y: [f32]) {
+    let step = std.simd.f32x8.splat(step)
+    let low = std.simd.f32x8.splat(low)
+    for j in 0..4 {
+        let s = std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(sum, j * 8))
+        let v = std.simd.f32x8.mul(std.simd.f32x8.mul(s, step), std.simd.f32x8.load_slice(scale, j * 8))
+        v = std.simd.f32x8.fma(low, std.simd.f32x8.load_slice(sums, j * 8), v)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(v, std.simd.f32x8.load_slice(bias, j * 8)), mut y, j * 8)
+    }
+}
+
+/// 行を 0 から 255 に丸め、(刻み, 最小値) を返す
+priv fn round_row(x: [f32], mut out: [u8]) -> (f32, f32) {
+    let least = std.simd.f32x8.splat(x[0])
+    let most = least
+    let i = 0u64
+    while i + 8 <= x.len() {
+        let v = std.simd.f32x8.load_slice(x, i)
+        least = std.simd.f32x8.min(least, v)
+        most = std.simd.f32x8.max(most, v)
+        i = i + 8
+    }
+    let low = std.simd.f32x8.reduce_min(least)
+    let high = std.simd.f32x8.reduce_max(most)
+    while i < x.len() {
+        low = std.f32.min(low, x[i])
+        high = std.f32.max(high, x[i])
+        i = i + 1
+    }
+    let step = if high > low { (high - low) / 255.0f32 } else { 1.0f32 }
+    let inverse = 1.0f32 / step
+    let n = out.len()
+    let x = x[0..n]
+    for j in 0..n {
+        out[j] = ((x[j] - low) * inverse + ROUND).to_bits().to_u8()
+    }
+    (step, low)
+}
+
+/// y += x
+fn add(mut y: [f32], x: [f32]) {
+    let n = y.len()
+    let x = x[0..n]
+    for i in 0..n { y[i] = y[i] + x[i] }
+}
+
+priv fn sample(count: u64, seed: u32) -> Vec<f32> {
+    gaussian(count, seed)
+}
+
+test "both kernels match the plain product" {
+    for rows in [1u64, 5, 6, 13] {
+        let (inputs, outputs) = (36u64, 64u64)
+        let x = sample(rows * inputs, 1u32)
+        let w = sample(outputs * inputs, 2u32)
+        let bias = sample(outputs, 3u32)
+        let exact = Linear.exact(w, bias.clone(), inputs).apply(x, rows)
+        let rounded = Linear.rounded(w, bias.clone(), inputs).apply(x, rows)
+        for r in 0..rows {
+            for o in 0..outputs {
+                let want = bias[o]
+                for i in 0..inputs { want = want + x[r * inputs + i] * w[o * inputs + i] }
+                assert std.f32.abs(exact[r * outputs + o] - want) < 1.0e-4f32
+                assert std.f32.abs(rounded[r * outputs + o] - want) < 0.25f32
+            }
+        }
+    }
+}
+
+test "the exact kernel handles outputs that do not fill a panel" {
+    let x = sample(7 * 5, 4u32)
+    let w = sample(3 * 5, 5u32)
+    let y = Linear.exact(w, [0.5f32, 0.5f32, 0.5f32], 5).apply(x, 7)
+    for r in 0..7 {
+        for o in 0..3 {
+            let want = 0.5f32
+            for i in 0..5 { want = want + x[r * 5 + i] * w[o * 5 + i] }
+            assert std.f32.abs(y[r * 3 + o] - want) < 1.0e-5f32
+        }
+    }
+}

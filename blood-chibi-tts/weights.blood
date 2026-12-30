@@ -1,0 +1,90 @@
+namespace blood_chibi_tts
+
+/// モデルのファイルが読めない理由
+@derive(Show)
+pub struct BadModel { why: str }
+
+/// 読み込んだ GGUF ファイル
+struct File {
+    bytes: Vec<u8>
+    info: gguf.Info
+}
+
+const F32: u32 = 0u32
+const Q4_1: u32 = 3u32
+
+fn File.open(path: str) -> File needs { std.sys.Fs } fails { std.sys.IoError, BadModel } {
+    let bytes = std.sys.Fs.read(path)?
+    let info = gguf.inspect(bytes, bytes.len())
+    if !info.is_ok() { fail BadModel { why: "$path は GGUF として読めません(${info.status})" } }
+    File { bytes: move bytes, info: move info }
+}
+
+priv fn missing(key: str) -> BadModel { BadModel { why: "$key がないか、型が違います" } }
+
+fn File.int(f: File, key: str) -> u64 fails { BadModel } {
+    let .Some(v) = gguf.get_u32(f.bytes, key) else { fail missing(key) }
+    v.to_u64()
+}
+
+fn File.float(f: File, key: str) -> f32 fails { BadModel } {
+    let .Some(v) = gguf.get_f32(f.bytes, key) else { fail missing(key) }
+    v
+}
+
+fn File.text(f: File, key: str) -> str fails { BadModel } {
+    let .Some(v) = gguf.get_str(f.bytes, key) else { fail missing(key) }
+    v
+}
+
+fn File.floats(f: File, key: str) -> Vec<f32> fails { BadModel } {
+    let .Some(a) = gguf.get_array_info(f.bytes, key) else { fail missing(key) }
+    if a.elem_type != .Float32 { fail missing(key) }
+    floats(f.bytes.view_of()[a.data_offset..a.data_offset + 4 * a.count])
+}
+
+fn File.texts(f: File, key: str) -> Vec<str> fails { BadModel } {
+    let .Some(a) = gguf.get_array_info(f.bytes, key) else { fail missing(key) }
+    if a.elem_type != .String { fail missing(key) }
+    let out: Vec<str> = []
+    let at = a.data_offset
+    for _ in 0..a.count {
+        let .Some(s) = gguf.read_str_span(f.bytes, at, gguf.MAX_STR_LEN) else { fail missing(key) }
+        let .Some(text) = s.span.to_str(f.bytes) else { fail missing(key) }
+        out.push(move text)
+        at = s.next
+    }
+    out
+}
+
+/// テンソルを 32 ビット小数に広げる。count は値の数
+fn File.tensor(f: File, name: str, count: u64) -> Vec<f32> fails { BadModel } {
+    let .Some(t) = gguf.find_tensor(f.bytes, f.info, name) else { fail missing(name) }
+    let .Some(span) = gguf.tensor_data_span(f.info, t) else { fail missing(name) }
+    let .Some(raw) = span.slice(f.bytes) else { fail missing(name) }
+    let size = t.dims[0] * t.dims[1] * t.dims[2] * t.dims[3]
+    if size != count { fail BadModel { why: "$name の値は $size 個で、$count 個ではありません" } }
+    if t.elem_type == F32 { return floats(raw) }
+    if t.elem_type != Q4_1 { fail BadModel { why: "$name は対応していない形式です(int4 のファイルを使ってください)" } }
+    // 20 バイトに 32 個。float16 の刻みと最小値、続いて 4 ビットの値で、前の 16 個が下位、後の 16 個が上位
+    let out = Vec.with_capacity<f32>(count)
+    for b in 0..raw.len() / 20 {
+        let block = raw[b * 20..(b + 1) * 20]
+        let step = half(block, 0)
+        let least = half(block, 2)
+        for j in 0..16 { out.push((block[4 + j] & 15u8).to_f32() * step + least) }
+        for j in 0..16 { out.push((block[4 + j] >> 4).to_f32() * step + least) }
+    }
+    out
+}
+
+priv fn half(b: [u8], at: u64) -> f32 {
+    std.f16.from_bits(b[at].to_u16() | (b[at + 1].to_u16() << 8)).to_f32()
+}
+
+fn floats(raw: [u8]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(raw.len() / 4)
+    let r = std.bytes.Reader.new(raw)
+    for _ in 0..raw.len() / 4 { out.push(std.f32.from_bits(r.u32_le() ?? 0u32)) }
+    out
+}

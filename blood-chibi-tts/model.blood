@@ -1,0 +1,404 @@
+namespace blood_chibi_tts
+
+struct Config {
+    channels: u64
+    heads: u64
+    feedforward: u64
+    kernel: u64
+    predictor: u64
+    hop: u64
+    sample_rate: u64
+    synth_fft: u64
+    synth_hop: u64
+    noise_fft: u64
+    noise_hop: u64
+    cep_causal: u64
+    cep_anti: u64
+    noise_cep: u64
+    harmonic_limit: f32
+    f0_min: f32
+    f0_max: f32
+    pitch_reference: f32
+    max_tokens: u64
+    max_frames: u64
+    pitch_values: u64
+    phase_smooth: u64
+    phase_start: f32
+    phase_full: f32
+    /// 声ごとの位相の揺れの大きさ(ラジアン)
+    phase_noise: Vec<f32>
+    voices: Vec<str>
+    symbols: Vec<str>
+}
+
+struct Norm { weight: Vec<f32>, bias: Vec<f32> }
+
+struct Block {
+    norm1: Norm
+    qkv: Linear
+    out: Linear
+    norm2: Norm
+    /// [taps, channels]
+    depthwise: Vec<f32>
+    depthwise_bias: Vec<f32>
+    expand: Linear
+    project: Linear
+}
+
+struct Stack { blocks: Vec<Block>, norm: Norm }
+
+pub struct Model {
+    config: Config
+    tokens: Vec<f32>
+    stress: Vec<f32>
+    voices: Vec<f32>
+    frame_voices: Vec<f32>
+    encoder: Stack
+    conv1: Linear
+    conv1_norm: Norm
+    conv2: Linear
+    conv2_norm: Norm
+    duration: Linear
+    frame_position: Linear
+    prosody: Stack
+    prosody_head: Linear
+    prosody_projection: Linear
+    acoustic: Stack
+    harmonic: Linear
+    noise: Linear
+    synth_fft: Fft
+    noise_fft: Fft
+}
+
+pub struct Options {
+    voice: u64 = 0
+    speed: f32 = 1.0f32
+    pitch_shift: f32 = 0.0f32
+    pitch_range: f32 = 1.0f32
+    seed: u32 = 0u32
+}
+
+/// 照合のとき、モデルが決める値や乱数の代わりに使うもの。空なら使わない
+struct Given {
+    durations: Vec<u64> = []
+    noise: Vec<f32> = []
+    phase_white: Vec<f32> = []
+}
+
+/// 音声と、途中の段階の値
+pub struct Speech {
+    audio: Vec<f32>
+    durations: Vec<u64>
+    f0: Vec<f32>
+    /// モデルが予測した長さ。Given で差し替えても変わらない
+    own_durations: Vec<u64>
+    hidden: Vec<f32>
+    predicted: Vec<f32>
+    /// [フレーム, (高さの対数, 有声の度合い, 強さ)]
+    prosody: Vec<f32>
+    acoustic: Vec<f32>
+}
+
+/// 読みや設定が、モデルの受け取れる範囲にない
+@derive(Show)
+pub struct BadInput { why: str }
+
+const VOWELS: [str; 5] = ["a", "i", "u", "e", "o"]
+const NOT_PHONES: [str; 7] = ["<pad>", "<bos>", "<eos>", "<sp>", "_", "?", "!"]
+
+/// 重みをどう計算するか
+@derive(Copy, Eq)
+pub enum Precision {
+    /// 32 ビット小数のまま
+    Exact,
+    /// 重みと入力を 8 ビットに丸めて整数で掛ける
+    Rounded,
+}
+
+priv fn File.linear(f: File, name: str, inputs: u64, outputs: u64, p: Precision) -> Linear fails { BadModel } {
+    let weight = f.tensor("$name.weight", inputs * outputs)?
+    let bias = f.tensor("$name.bias", outputs)?
+    match p {
+        .Exact => Linear.exact(weight, move bias, inputs),
+        .Rounded => Linear.rounded(weight, move bias, inputs),
+    }
+}
+
+priv fn File.norm(f: File, name: str, width: u64) -> Norm fails { BadModel } {
+    Norm { weight: f.tensor("$name.weight", width)?, bias: f.tensor("$name.bias", width)? }
+}
+
+priv fn File.stack(f: File, name: str, layers: u64, c: Config, p: Precision) -> Stack fails { BadModel } {
+    let n = c.channels
+    let blocks: Vec<Block> = []
+    for k in 0..layers {
+        let at = "$name.blocks.$k"
+        let taps = f.tensor("$at.depthwise.weight", n * c.kernel)?
+        blocks.push(Block {
+            norm1: f.norm("$at.norm1", n)?,
+            qkv: f.linear("$at.attention.qkv", n, 3 * n, p)?,
+            out: f.linear("$at.attention.out", n, n, p)?,
+            norm2: f.norm("$at.norm2", n)?,
+            depthwise: [taps[i % n * c.kernel + i / n] for i in 0..n * c.kernel],
+            depthwise_bias: f.tensor("$at.depthwise.bias", n)?,
+            expand: f.linear("$at.expand", n, c.feedforward, p)?,
+            project: f.linear("$at.project", c.feedforward, n, p)?,
+        })
+    }
+    Stack { blocks: move blocks, norm: f.norm("$name.norm", n)? }
+}
+
+pub fn Model.open(path: str, p: Precision) -> Model needs { std.sys.Fs } fails { std.sys.IoError, BadModel } {
+    let f = File.open(path)?
+    let arch = f.text("general.architecture")?
+    if arch != "chibi-tts" || f.int("chibi.layout")? != 2 { fail BadModel { why: "$path は chibi-tts の layout 2 ではありません" } }
+    if f.text("chibi-tts.input.layout")? != "ja-l1-1" || f.text("chibi-tts.input.devoice")? != "devoice-v2" {
+        fail BadModel { why: "$path は、知らない読みの形式を使っています" }
+    }
+    let c = Config {
+        channels: f.int("chibi-tts.channels")?,
+        heads: f.int("chibi-tts.heads")?,
+        feedforward: f.int("chibi-tts.feedforward")?,
+        kernel: f.int("chibi-tts.kernel")?,
+        predictor: f.int("chibi-tts.predictor_channels")?,
+        hop: f.int("chibi-tts.hop")?,
+        sample_rate: f.int("chibi-tts.sample_rate")?,
+        synth_fft: f.int("chibi-tts.synth_fft")?,
+        synth_hop: f.int("chibi-tts.synth_hop")?,
+        noise_fft: f.int("chibi-tts.noise_fft")?,
+        noise_hop: f.int("chibi-tts.noise_hop")?,
+        cep_causal: f.int("chibi-tts.cep_causal")?,
+        cep_anti: f.int("chibi-tts.cep_anti")?,
+        noise_cep: f.int("chibi-tts.noise_cep")?,
+        harmonic_limit: f.float("chibi-tts.harmonic_limit")?,
+        f0_min: f.float("chibi-tts.f0_min")?,
+        f0_max: f.float("chibi-tts.f0_max")?,
+        pitch_reference: f.float("chibi-tts.pitch_reference_hz")?,
+        max_tokens: f.int("chibi-tts.max_tokens")?,
+        max_frames: f.int("chibi-tts.max_frames")?,
+        pitch_values: f.int("chibi-tts.input.pitch_values")?,
+        phase_smooth: f.int("chibi-tts.phase_noise_smooth")?,
+        phase_start: f.float("chibi-tts.phase_noise_start")?,
+        phase_full: f.float("chibi-tts.phase_noise_full")?,
+        phase_noise: f.floats("chibi-tts.phase_noise")?,
+        voices: f.texts("chibi-tts.voices")?,
+        symbols: f.texts("chibi-tts.input.symbols")?,
+    }
+    let n = c.channels
+    let voices = c.voices.len()
+    // transformer.blood が前提にしている大きさ
+    if n % 32 != 0 || n / c.heads % 16 != 0 || c.phase_noise.len() != voices { fail BadModel { why: "$path の大きさには対応していません" } }
+    Model {
+        tokens: f.tensor("tokens.weight", c.symbols.len() * n)?,
+        stress: f.tensor("stress.weight", c.pitch_values * n)?,
+        voices: f.tensor("voices.weight", voices * n)?,
+        frame_voices: f.tensor("frame_voices.weight", voices * n)?,
+        encoder: f.stack("encoder", f.int("chibi-tts.encoder_layers")?, c, p)?,
+        conv1: f.linear("duration.conv1", 3 * n, c.predictor, p)?,
+        conv1_norm: f.norm("duration.norm1", c.predictor)?,
+        conv2: f.linear("duration.conv2", 3 * c.predictor, c.predictor, p)?,
+        conv2_norm: f.norm("duration.norm2", c.predictor)?,
+        duration: f.linear("duration.out", c.predictor, 2, .Exact)?,
+        frame_position: f.linear("frame_position", 3, n, .Exact)?,
+        prosody: f.stack("prosody_stack", f.int("chibi-tts.prosody_layers")?, c, p)?,
+        prosody_head: f.linear("prosody_head", n, 3, .Exact)?,
+        prosody_projection: f.linear("prosody_projection", 3, n, .Exact)?,
+        acoustic: f.stack("acoustic_stack", f.int("chibi-tts.acoustic_layers")?, c, p)?,
+        harmonic: f.linear("vocoder.harmonic", n, c.cep_causal + c.cep_anti + c.hop / c.synth_hop, .Exact)?,
+        noise: f.linear("vocoder.noise", n, c.noise_cep + c.hop / c.noise_hop, .Exact)?,
+        synth_fft: Fft.new(c.synth_fft),
+        noise_fft: Fft.new(c.noise_fft),
+        config: move c,
+    }
+}
+
+/// 1 つの発話を合成する。ids と stress は、端の記号も含む音素の番号とピッチの値
+pub fn Model.speak(m: Model, ids: [u64], stress: [u64], o: Options) -> Speech fails { BadInput } {
+    m.speak_given(ids, stress, o, Given {})?
+}
+
+fn Model.speak_given(m: Model, ids: [u64], stress: [u64], o: Options, given: Given) -> Speech fails { BadInput } {
+    let c = m.config
+    let n = ids.len()
+    if n == 0 || n > c.max_tokens || stress.len() != n { fail BadInput { why: "音素は 1 個から ${c.max_tokens} 個までです" } }
+    if o.voice >= c.voices.len() { fail BadInput { why: "声の番号が範囲の外です" } }
+    if !(o.speed >= 0.25f32 && o.speed <= 4.0f32) { fail BadInput { why: "話速は 0.25 から 4 までです" } }
+    for t in 0..n {
+        if ids[t] >= c.symbols.len() || stress[t] >= c.pitch_values { fail BadInput { why: "音素かピッチの値が範囲の外です" } }
+    }
+    let hidden = m.encoder.run(m.embed(ids, stress, o.voice), n, c)
+    let predicted = m.predict_durations(hidden, n)
+    let own_durations = m.durations(predicted, ids, o.speed)
+    let durations = if given.durations.len() > 0 { given.durations.clone() } else { own_durations.clone() }
+    let owner: Vec<u64> = []
+    let place: Vec<f32> = []
+    for t in 0..n {
+        for k in 0..durations[t] {
+            owner.push(t)
+            let relative = (k.to_f32() + 0.5f32) / durations[t].to_f32()
+            place.push(relative)
+            place.push(1.0f32 - relative)
+            place.push(std.f32.log1p(durations[t].to_f32()) / 4.0f32)
+        }
+    }
+    let frames = owner.len()
+    if frames == 0 || frames > c.max_frames { fail BadInput { why: "音声が長すぎます。文を分けてください" } }
+    let x = m.frame_position.apply(place, frames)
+    let voice = m.frame_voices.view_of()[o.voice * c.channels..(o.voice + 1) * c.channels]
+    for t in 0..frames {
+        add(mut x[t * c.channels..(t + 1) * c.channels], hidden[owner[t] * c.channels..(owner[t] + 1) * c.channels])
+        add(mut x[t * c.channels..(t + 1) * c.channels], voice)
+    }
+    let melody = m.prosody.run(move x, frames, c)
+    let prosody = m.prosody_head.apply(melody, frames)
+    for t in 0..frames {
+        // 母音は、モデルが無声と予測しても有声にする
+        if is_one_of(c.symbols[ids[owner[t]]], VOWELS) { prosody[3 * t + 1] = std.f32.max(prosody[3 * t + 1], 2.0f32) }
+    }
+    if o.pitch_range != 1.0f32 { widen_pitch(mut prosody, o.pitch_range) }
+    let told = Vec.with_capacity<f32>(3 * frames)
+    let f0 = Vec.with_capacity<f32>(frames)
+    for t in 0..frames {
+        told.push(std.f32.clamp(prosody[3 * t], -2.0f32, 1.8f32))
+        told.push(if prosody[3 * t + 1] > 0.0f32 { 1.0f32 } else { 0.0f32 })
+        told.push(std.f32.clamp(prosody[3 * t + 2], -4.5f32, 3.0f32))
+        f0.push(std.f32.clamp(c.pitch_reference * std.f32.exp(prosody[3 * t] + o.pitch_shift), c.f0_min, c.f0_max))
+    }
+    let x = m.prosody_projection.apply(told, frames)
+    add(mut x, melody)
+    let acoustic = m.acoustic.run(move x, frames, c)
+    let audio = m.vocode(acoustic, f0, o, given)
+    let lead = if c.symbols[ids[0]] == "<bos>" { durations[0] } else { 0u64 }
+    let trail = if c.symbols[ids[n - 1]] == "<eos>" { durations[n - 1] } else { 0u64 }
+    fade_edges(mut audio, lead, trail, c.hop)
+    Speech {
+        audio: move audio, durations: move durations, f0: move f0, own_durations: move own_durations, hidden: move hidden,
+        predicted: move predicted, prosody: move prosody, acoustic: move acoustic,
+    }
+}
+
+fn is_one_of(s: str, set: [str]) -> bool {
+    for v in set {
+        if v == s { return true }
+    }
+    false
+}
+
+priv fn Model.embed(m: Model, ids: [u64], stress: [u64], voice: u64) -> Vec<f32> {
+    let w = m.config.channels
+    let x = Vec.filled<f32>(ids.len() * w, 0.0f32)
+    for t in 0..ids.len() {
+        add(mut x[t * w..(t + 1) * w], m.tokens.view_of()[ids[t] * w..(ids[t] + 1) * w])
+        add(mut x[t * w..(t + 1) * w], m.stress.view_of()[stress[t] * w..(stress[t] + 1) * w])
+        add(mut x[t * w..(t + 1) * w], m.voices.view_of()[voice * w..(voice + 1) * w])
+    }
+    x
+}
+
+/// 前後 1 行をつなげた [rows, 3 * width]。端の外は 0
+priv fn patches(x: [f32], rows: u64, width: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(3 * rows * width, 0.0f32)
+    for t in 0..rows {
+        let from = if t == 0 { 1u64 } else { 0u64 }
+        let to = if t + 1 == rows { 2u64 } else { 3u64 }
+        let _ = std.slice.copy_from(mut out[(3 * t + from) * width..(3 * t + to) * width], x[(t + from - 1) * width..(t + to - 1) * width])
+    }
+    out
+}
+
+/// 各音素の log(1 + フレーム数) と、間(ま)があるかどうかの度合い
+priv fn Model.predict_durations(m: Model, hidden: [f32], n: u64) -> Vec<f32> {
+    let c = m.config
+    let d = m.conv1.apply(patches(hidden, n, c.channels), n)
+    gelu_all(mut d)
+    m.conv1_norm.apply(mut d)
+    let e = m.conv2.apply(patches(d, n, c.predictor), n)
+    gelu_all(mut e)
+    m.conv2_norm.apply(mut e)
+    m.duration.apply(e, n)
+}
+
+priv fn Model.durations(m: Model, predicted: [f32], ids: [u64], speed: f32) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(ids.len())
+    for t in 0..ids.len() {
+        let length = std.f32.clamp(predicted[2 * t], 0.0f32, 5.993961f32) // ln(401)
+        let frames = std.f32.max(std.f32.round_ties_even(std.f32.expm1(length) / speed), 1.0f32).to_u64()
+        let symbol = m.config.symbols[ids[t]]
+        let optional = is_one_of(symbol, NOT_PHONES) && symbol != "<bos>" && symbol != "<eos>"
+        out.push(if optional && predicted[2 * t + 1] <= 0.0f32 { 0u64 } else { frames })
+    }
+    out
+}
+
+/// 有声の部分の平均を中心に、声の高さの動きを広げる
+priv fn widen_pitch(mut prosody: [f32], range: f32) {
+    let frames = prosody.len() / 3
+    let sum = 0.0f32
+    let count = 0u64
+    for t in 0..frames {
+        if prosody[3 * t + 1] > 0.0f32 {
+            sum = sum + prosody[3 * t]
+            count = count + 1
+        }
+    }
+    let mean = sum / std.num.max(count, 1u64).to_f32()
+    for t in 0..frames { prosody[3 * t] = mean + (prosody[3 * t] - mean) * range }
+}
+
+priv fn lifter(i: u64) -> f32 {
+    if i == 0 { 2.0f32 } else { 1.0f32 / (1.0f32 + i.to_f32() / 4.0f32) }
+}
+
+/// パルス列と雑音を、それぞれフレームごとのフィルターに通して足す
+priv fn Model.vocode(m: Model, acoustic: [f32], f0: [f32], o: Options, given: Given) -> Vec<f32> {
+    let c = m.config
+    let frames = f0.len()
+    let samples = frames * c.hop
+    let h = m.harmonic.apply(acoustic, frames)
+    let width = m.harmonic.outputs
+    let steps = c.hop / c.synth_hop
+    let count = c.cep_causal + c.cep_anti
+    let rows = steps * frames + 3
+    let cepstra = Vec.filled<f32>(rows * count, 0.0f32)
+    for f in 0..rows {
+        let sub = std.num.min(f, steps * frames - 1)
+        let here = sub / steps * width
+        let next = std.num.min((sub + 1) / steps, frames - 1) * width
+        for i in 0..count {
+            let scale = if i < c.cep_causal { lifter(i) } else { lifter(i - c.cep_causal + 1) }
+            cepstra[f * count + i] = 0.5f32 * (h[here + i] + h[next + i]) * scale
+        }
+        cepstra[f * count] = cepstra[f * count] + h[here + count + sub % steps]
+    }
+    let bins = c.synth_fft / 2 + 1
+    let depth = c.phase_noise[o.voice]
+    let phase: Vec<f32> = []
+    if depth > 0.0f32 {
+        let values = (rows + 2 * c.phase_smooth) * bins
+        let width = c.sample_rate.to_f32() / c.synth_fft.to_f32()
+        if given.phase_white.len() >= values {
+            phase = phase_field(given.phase_white.view_of()[0..values], bins, c.phase_smooth, depth, c.phase_start, c.phase_full, width)
+        } else {
+            let white = gaussian(values, o.seed.wrapping_add(104729u32))
+            phase = phase_field(white, bins, c.phase_smooth, depth, c.phase_start, c.phase_full, width)
+        }
+    }
+    let pulses = pulse_train(f0, c.sample_rate.to_f32(), c.hop, c.harmonic_limit)
+    let voiced = filtered(pulses, m.synth_fft, c.synth_hop, rows, cepstra, c.cep_causal, c.cep_anti, phase)
+
+    let g = m.noise.apply(acoustic, frames)
+    let width = m.noise.outputs
+    let steps = c.hop / c.noise_hop
+    let rows = steps * frames + 3
+    let cepstra = Vec.filled<f32>(rows * c.noise_cep, 0.0f32)
+    for f in 0..rows {
+        let sub = std.num.min(f, steps * frames - 1)
+        let here = sub / steps * width
+        for i in 0..c.noise_cep { cepstra[f * c.noise_cep + i] = g[here + i] * lifter(i) }
+        cepstra[f * c.noise_cep] = cepstra[f * c.noise_cep] + g[here + c.noise_cep + sub % steps]
+    }
+    let noise = if given.noise.len() >= samples { given.noise.slice(0, samples) } else { gaussian(samples, o.seed) }
+    let unvoiced = filtered(noise, m.noise_fft, c.noise_hop, rows, cepstra, c.noise_cep, 0, [])
+    add(mut voiced, unvoiced)
+    voiced
+}

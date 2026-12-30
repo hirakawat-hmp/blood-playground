@@ -1,0 +1,75 @@
+namespace blood_chibi_tts
+
+const USAGE: str = "使い方:
+  blood_chibi_tts speak <モデル> <出力.wav> <声> <読み>
+  blood_chibi_tts check <モデル> <reference のフォルダ>
+  blood_chibi_tts bench <モデル> <bench.tsv>
+--exact を付けると、丸めずに 32 ビット小数で計算します
+"
+
+priv fn numbers(field: str) -> Vec<u64> fails { std.Malformed, std.Overflow } {
+    let out: Vec<u64> = []
+    for n in field.split(" ") { out.push(std.num.parse_u64(n)?) }
+    out
+}
+
+/// 決めた 15 文を続けて合成し、最初の 1 回を捨てた 5 回の中央値を出す
+priv fn bench(m: Model, inputs: str) -> str fails { std.Malformed, std.Overflow, BadInput } {
+    let readings: Vec<Reading> = []
+    for line in inputs.trim().lines() {
+        let fields = line.split("\t")
+        readings.push(Reading { ids: numbers(fields[1])?, stress: numbers(fields[2])? })
+    }
+    let times: Vec<u64> = []
+    let samples = 0u64
+    for run in 0..6 {
+        samples = 0
+        let start = std.perf.now_ns()
+        for k in 0..readings.len() {
+            samples = samples + m.speak(readings[k].ids, readings[k].stress, Options { seed: k.to_u32() })?.audio.len()
+        }
+        if run > 0 { times.push(std.perf.now_ns() - start) }
+    }
+    times.sort()
+    let ms = times[2].to_f64() / 1.0e6
+    let seconds = samples.to_f64() / m.config.sample_rate.to_f64()
+    let all = std.text.join([std.text.show((t + 500000) / 1000000) for t in times], " ")
+    "音声 $seconds 秒、中央値 ${std.f64.round(ms * 10.0) / 10.0} ms($all)、${std.f64.round(seconds * 1000.0 / ms)} 倍速\n"
+}
+
+priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad, BadInput, BadModel } {
+    let precision = Precision.Rounded
+    let words: Vec<str> = []
+    for a in args {
+        if a == "--exact" { precision = .Exact } else { words.push(a.clone()) }
+    }
+    let command = if words.len() > 0 { words[0].clone() } else { "" }
+    if command == "speak" && words.len() == 5 {
+        let m = Model.open(words[1], precision)?
+        let voice = 0u64
+        while voice < m.config.voices.len() && m.config.voices[voice] != words[3] { voice = voice + 1 }
+        if voice == m.config.voices.len() { fail BadInput { why: "声は ${std.text.join(m.config.voices, "、")} から選んでください" } }
+        let r = m.reading(words[4])?
+        let s = m.speak(r.ids, r.stress, Options { voice })?
+        std.sys.Fs.write(words[2], wav(s.audio, m.config.sample_rate))?
+    } else if command == "check" && words.len() == 3 {
+        std.sys.Stdio.write_out(compare(Model.open(words[1], precision)?, words[2])?)?
+    } else if command == "bench" && words.len() == 3 {
+        std.sys.Stdio.write_out(bench(Model.open(words[1], precision)?, std.sys.Fs.read_text(words[2])?)?)?
+    } else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2u8
+    }
+    0u8
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad } {
+    provide { std.sys.Host } {
+        try { run(std.os.args())? } catch {
+            BadInput { why } => { std.sys.Stdio.eprintln(why); 1u8 }
+            BadModel { why } => { std.sys.Stdio.eprintln(why); 1u8 }
+            _ => ?
+        }
+    }
+}
