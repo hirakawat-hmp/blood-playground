@@ -2,7 +2,7 @@
 
 use std::f64::consts::PI;
 
-use crate::fft::Fft;
+use crate::fft::{Fft, LANES};
 use crate::math::{exp, sin_cos};
 use crate::model::Config;
 use crate::nn::Linear;
@@ -35,65 +35,89 @@ impl Filter {
     ) -> Vec<f32> {
         let size = self.fft.size();
         let (half, hop) = (size / 2, self.hop);
-        // 前後に窓の半分ずつの余白を置く。区間は 2 つずつ逆変換するので、奇数なら 1 つ分多く取る
-        let padded: Vec<f32> = std::iter::repeat_n(0.0, half)
-            .chain(source.iter().copied())
-            .chain(std::iter::repeat(0.0))
-            .take(frames * hop + size)
-            .collect();
-        let mut sum = vec![0f32; (frames + 1) * hop + size];
-        let (mut re, mut im) = (vec![0f32; size], vec![0f32; size]);
-        let (mut gains, mut angles) = (vec![0f32; half + 1], vec![0f32; half + 1]);
-        let mut spectra = [(); 2].map(|()| (vec![0f32; half + 1], vec![0f32; half + 1]));
-        for f in (0..frames).step_by(2) {
+        // 前後に窓の半分ずつの余白を置く。区間はまとめて変換するので、余る分も取っておく
+        const BATCH: usize = 2 * LANES;
+        let length = frames.next_multiple_of(BATCH) * hop + size;
+        let mut padded = vec![0f32; length];
+        padded[half..half + source.len()].copy_from_slice(source);
+        let mut sum = vec![0f32; length];
+        let zeros = |count: usize| vec![[0f32; LANES]; count];
+        let (mut re, mut im) = (zeros(size), zeros(size));
+        let (mut gains, mut angles) = (zeros(half + 1), zeros(half + 1));
+        let mut spectra = [(); 2].map(|()| (zeros(half + 1), zeros(half + 1)));
+        let mut coefficients = vec![0f32; size];
+        for first in (0..frames).step_by(BATCH) {
+            // 偶数番目の区間と奇数番目の区間に分ける
             for (j, (out_re, out_im)) in spectra.iter_mut().enumerate() {
-                let f = f + j;
-                if f >= frames {
-                    out_re.fill(0.0);
-                    out_im.fill(0.0);
-                    continue;
-                }
+                im.fill([0.0; LANES]);
                 // 音と係数はどちらも実数なので、実部と虚部に入れて 1 回で変換し、あとで分ける
-                for ((v, x), w) in re.iter_mut().zip(&padded[f * hop..]).zip(&self.window) {
-                    *v = x * w;
+                for l in 0..LANES {
+                    let f = first + 2 * l + j;
+                    for ((x, w), &to) in padded[f * hop..].iter().zip(&self.window).zip(&self.fft.place) {
+                        re[to][l] = x * w;
+                    }
+                    if f < frames {
+                        coefficients.fill(0.0);
+                        cepstrum(f, &mut coefficients);
+                        for (c, &to) in coefficients.iter().zip(&self.fft.place) {
+                            im[to][l] = *c;
+                        }
+                    }
                 }
-                im.fill(0.0);
-                cepstrum(f, &mut im);
                 self.fft.forward(&mut re, &mut im);
-                // 先に並べ替えだけをして、重い計算の繰り返しを SIMD にする
                 for k in 0..=half {
                     let m = (size - k) % size;
-                    out_re[k] = (re[k] + re[m]) * 0.5;
-                    out_im[k] = (im[k] - im[m]) * 0.5;
-                    gains[k] = (im[k] + im[m]) * 0.5;
-                    angles[k] = (re[m] - re[k]) * 0.5;
+                    for l in 0..LANES {
+                        out_re[k][l] = (re[k][l] + re[m][l]) * 0.5;
+                        out_im[k][l] = (im[k][l] - im[m][l]) * 0.5;
+                        gains[k][l] = (im[k][l] + im[m][l]) * 0.5;
+                        angles[k][l] = (re[m][l] - re[k][l]) * 0.5;
+                    }
                 }
-                crate::nn::add(&mut angles, phase(f));
-                for (((a, b), gain), angle) in out_re.iter_mut().zip(&mut *out_im).zip(&gains).zip(&angles) {
+                for l in 0..LANES {
+                    let f = first + 2 * l + j;
+                    if f < frames {
+                        for (angle, sway) in angles.iter_mut().zip(phase(f)) {
+                            angle[l] += sway;
+                        }
+                    }
+                }
+                let response = gains.as_flattened().iter().zip(angles.as_flattened());
+                let values = out_re.as_flattened_mut().iter_mut().zip(out_im.as_flattened_mut());
+                for ((a, b), (gain, angle)) in values.zip(response) {
                     let gain = exp(gain.clamp(-14.0, 6.0));
                     let (sin, cos) = sin_cos(*angle);
                     (*a, *b) = (gain * (*a * cos - *b * sin), gain * (*a * sin + *b * cos));
                 }
                 // 実数の波形では、両端の周波数に虚部がない
-                (out_im[0], out_im[half]) = (0.0, 0.0);
+                (out_im[0], out_im[half]) = ([0.0; LANES], [0.0; LANES]);
             }
             // 2 区間の波形を実部と虚部に入れて、1 回で逆変換する。共役をとると、順変換で逆変換ができる
             let [(xr, xi), (yr, yi)] = &spectra;
             for k in 0..=half {
-                re[k] = xr[k] - yi[k];
-                im[k] = -(xi[k] + yr[k]);
+                let to = self.fft.place[k];
+                for l in 0..LANES {
+                    re[to][l] = xr[k][l] - yi[k][l];
+                    im[to][l] = -(xi[k][l] + yr[k][l]);
+                }
             }
             for k in 1..half {
-                re[size - k] = xr[k] + yi[k];
-                im[size - k] = xi[k] - yr[k];
+                let to = self.fft.place[size - k];
+                for l in 0..LANES {
+                    re[to][l] = xr[k][l] + yi[k][l];
+                    im[to][l] = xi[k][l] - yr[k][l];
+                }
             }
             self.fft.forward(&mut re, &mut im);
             let scale = 1.0 / size as f32;
-            for ((s, v), w) in sum[f * hop..].iter_mut().zip(&re).zip(&self.window) {
-                *s += v * scale * w;
-            }
-            for ((s, v), w) in sum[(f + 1) * hop..].iter_mut().zip(&im).zip(&self.window) {
-                *s -= v * scale * w;
+            for l in 0..LANES {
+                let f = first + 2 * l;
+                for ((s, v), w) in sum[f * hop..].iter_mut().zip(&re).zip(&self.window) {
+                    *s += v[l] * scale * w;
+                }
+                for ((s, v), w) in sum[(f + 1) * hop..].iter_mut().zip(&im).zip(&self.window) {
+                    *s -= v[l] * scale * w;
+                }
             }
         }
         // 窓を 2 回かけた分を割り戻す

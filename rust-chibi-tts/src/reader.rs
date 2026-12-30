@@ -6,7 +6,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::kana::{Accent, Reading, split_moras};
 use crate::load::Loader;
-use crate::matrix::Packed;
+use crate::matrix::{Packed, Precision};
 use crate::nn::{Layer, LayerNorm, Linear, add};
 use crate::text::SP;
 use crate::words::{Words, take_accents, take_kana};
@@ -22,7 +22,7 @@ impl Loader<'_> {
         d: usize,
         decoder: bool,
     ) -> Result<Vec<Layer>, Error> {
-        let int = |name: &str| self.0.u32(&format!("chibi-yomi.{name}")).map(|v| v as usize);
+        let int = |name: &str| self.file.u32(&format!("chibi-yomi.{name}")).map(|v| v as usize);
         let (count, ff, heads) = (int(count)?, int(ff)?, int("heads")?);
         if ff == 0 || heads == 0 || !d.is_multiple_of(heads) {
             return Err(Error::Model("設定の値が正しくありません".into()));
@@ -80,7 +80,7 @@ pub struct Reader {
 
 impl Reader {
     /// chibi-runtime 用に公開されている chibi-yomi の GGUF ファイル(レイアウト 2)の中身から作る。
-    pub fn new(file: &[u8]) -> Result<Self, Error> {
+    pub fn new(file: &[u8], precision: Precision) -> Result<Self, Error> {
         let g = Gguf::read(file)?;
         g.require_model("chibi-yomi")?;
         g.require("chibi-yomi.layout", "ja-l1-1")?;
@@ -102,10 +102,10 @@ impl Reader {
             return Err(wrong());
         }
 
-        let load = Loader(&g);
+        let load = Loader { file: &g, precision };
         // 文字の特徴は細い形で入っているので、先に広げておく
         let widen = load.table("embed.1", d, emb)?;
-        let widen = Packed::new(emb, d, |i, o| widen[o * emb + i]);
+        let widen = Packed::new(emb, d, Precision::Exact, |i, o| widen[o * emb + i]);
         let mut char_embed = vec![0f32; chars.len() * d];
         widen.multiply(&load.table("embed.0", chars.len(), emb)?, &mut char_embed);
         let numbered = |list: Vec<String>| list.into_iter().enumerate().map(|(i, s)| (s, i)).collect();

@@ -1,7 +1,46 @@
 //! 分岐も関数呼び出しもない多項式の近似。繰り返しの中で使うと、コンパイラーが SIMD 命令に変える。
 
 /// 足すと、小数点以下が丸められて整数が仮数の下の桁に入る数(1.5 × 2^23)。
-const ROUND: f32 = 12_582_912.0;
+pub const ROUND: f32 = 12_582_912.0;
+
+/// `f` で 1 つにまとめた値。16 個に分けて進め、SIMD にする。順序によらない `f` に使う。
+#[inline(always)]
+pub fn reduce(x: &[f32], first: f32, f: impl Fn(f32, f32) -> f32) -> f32 {
+    let mut lanes = [first; 16];
+    let (chunks, rest) = x.as_chunks::<16>();
+    for chunk in chunks {
+        for (lane, v) in lanes.iter_mut().zip(chunk) {
+            *lane = f(*lane, *v);
+        }
+    }
+    lanes.iter().chain(rest).fold(first, |a, b| f(a, *b))
+}
+
+/// `f` を通した値の合計。16 個の小計に分けて足し、SIMD にする。
+#[inline(always)]
+pub fn sum(x: &[f32], f: impl Fn(f32) -> f32) -> f32 {
+    let mut lanes = [0f32; 16];
+    let (chunks, rest) = x.as_chunks::<16>();
+    let rest: f32 = rest.iter().map(|v| f(*v)).sum();
+    for chunk in chunks {
+        for (lane, v) in lanes.iter_mut().zip(chunk) {
+            *lane += f(*v);
+        }
+    }
+    lanes.iter().sum::<f32>() + rest
+}
+
+/// 大きいほう。`f32::max` は NaN の扱いのために SIMD にならない。
+#[inline(always)]
+pub fn larger(a: f32, b: f32) -> f32 {
+    if b > a { b } else { a }
+}
+
+/// 小さいほう。`larger` と同じ理由で使う。
+#[inline(always)]
+pub fn smaller(a: f32, b: f32) -> f32 {
+    if b < a { b } else { a }
+}
 
 /// e^x。x は約 -87 から 88 に収める。
 #[inline(always)]

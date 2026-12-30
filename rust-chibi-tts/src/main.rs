@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 use std::{fs, io};
 
-use rust_chibi_tts::{Model, Options, Reader, Reading, Utterance, Words, limit_peak, speak, wav};
+use rust_chibi_tts::{Model, Options, Precision, Reader, Reading, Utterance, Words, limit_peak, speak, wav};
 
 const USAGE: &str = "\
 使い方: rust-chibi-tts [オプション] <文章>
@@ -29,6 +29,10 @@ const USAGE: &str = "\
   --phase-noise <数>       位相を揺らす幅(既定: 声ごとの値)
   --seed <数>              雑音を決める数(既定: 0)
   --no-peak-limit          大きすぎる音量を抑えない
+
+計算
+  --rounded                8 ビットに丸めて速く計算する。結果は少し変わる。
+                           AVX-512 VNNI がない CPU では、かえって遅い
 
 ファイル
   --output <ファイル>      書き出す WAV(既定: out.wav)
@@ -65,6 +69,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
     let mut options = Options::default();
     let (mut folder, mut output) = ("models".to_owned(), "out.wav".to_owned());
     let (mut model, mut yomi, mut dictionary, mut voice) = (None, None, None, None);
+    let mut precision = Precision::Exact;
     let (mut limit, mut use_dictionary, mut only_read) = (true, true, false);
     let (mut texts, mut utterances, mut words) = (Vec::new(), Vec::new(), Words::default());
     let mut args = args.into_iter();
@@ -73,6 +78,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
             "--no-peak-limit" => limit = false,
             "--no-dictionary" => use_dictionary = false,
             "--read" => only_read = true,
+            "--rounded" => precision = Precision::Rounded,
             _ if !arg.starts_with("--") => texts.push(arg),
             _ => {
                 let value = args.next().ok_or_else(|| format!("{arg} の値がありません"))?;
@@ -118,7 +124,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         Source::Utterances(_) => None,
         Source::Text(_) => {
             let path = yomi.unwrap_or_else(|| format!("{folder}/chibi-yomi-int4.gguf"));
-            let mut reader = Reader::new(&read(&path)?).map_err(|e| format!("{path}: {e}"))?;
+            let mut reader = Reader::new(&read(&path)?, precision).map_err(|e| format!("{path}: {e}"))?;
             if use_dictionary {
                 reader.words = parse_words(&dictionary.unwrap_or_else(|| format!("{folder}/words.tsv")))?;
             }
@@ -139,7 +145,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
     }
 
     let path = model.unwrap_or_else(|| format!("{folder}/chibi-tts-int4.gguf"));
-    let model = Model::new(&read(&path)?).map_err(|e| format!("{path}: {e}"))?;
+    let model = Model::new(&read(&path)?, precision).map_err(|e| format!("{path}: {e}"))?;
     let voice = match voice {
         None => 0,
         Some(name) => model.voices().iter().position(|v| *v == name).ok_or_else(|| {

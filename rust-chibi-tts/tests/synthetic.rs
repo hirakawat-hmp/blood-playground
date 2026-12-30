@@ -2,7 +2,7 @@
 
 mod common;
 
-use rust_chibi_tts::{Error, Model, Options, Overrides, Reader, Utterance, Words, speak};
+use rust_chibi_tts::{Error, Model, Options, Overrides, Precision, Reader, Utterance, Words, speak};
 
 fn utterance(text: &str) -> Utterance {
     Utterance::parse(text).unwrap()
@@ -22,7 +22,7 @@ fn assert_close(name: &str, got: &[f32], line: &str, tolerance: f32) {
 /// chibi-runtime(5108208)のネイティブ版を 32 ビット小数で計算させた値と比べる。
 #[test]
 fn matches_chibi_runtime() {
-    let model = Model::new(&common::model(&common::SMALL)).unwrap();
+    let model = Model::new(&common::model(&common::SMALL), Precision::Exact).unwrap();
     let mut lines = include_str!("fixtures/chibi-runtime.tsv").lines();
     let mut count = 0;
     while let Some(head) = lines.next() {
@@ -52,8 +52,32 @@ fn matches_chibi_runtime() {
 }
 
 #[test]
+fn rounding_changes_the_values_only_a_little() {
+    let u = utterance("ko1 N2 ni2 chi2 wa2 _ se1 ka2 i3 _");
+    let speak = |precision, durations: Option<Vec<usize>>| {
+        let model = Model::new(&common::model(&common::SMALL), precision).unwrap();
+        let mut fix = |_: &[&'static str], frames: &mut [usize]| {
+            if let Some(durations) = &durations {
+                frames.copy_from_slice(durations);
+            }
+        };
+        let overrides = Overrides { durations: Some(&mut fix), ..Default::default() };
+        model.speak_with(&u, 0, &Options::default(), overrides).unwrap().stages
+    };
+    let exact = speak(Precision::Exact, None);
+    let rounded = speak(Precision::Rounded, Some(exact.durations.clone()));
+    for (name, a, b) in
+        [("hidden", &exact.hidden, &rounded.hidden), ("acoustic", &exact.acoustic, &rounded.acoustic)]
+    {
+        let power = |values: &mut dyn Iterator<Item = f32>| values.map(|v| v * v).sum::<f32>();
+        let error = power(&mut a.iter().zip(b).map(|(a, b)| a - b)) / power(&mut a.iter().copied());
+        assert!(error > 0.0 && error.sqrt() < 0.05, "{name}: {}", error.sqrt());
+    }
+}
+
+#[test]
 fn overrides_replace_the_values_in_between() {
-    let model = Model::new(&common::model(&common::SMALL)).unwrap();
+    let model = Model::new(&common::model(&common::SMALL), Precision::Exact).unwrap();
     let (u, options) = (utterance("a1 _"), Options::default());
     let speak = |overrides: Overrides| model.speak_with(&u, 0, &options, overrides);
     // <bos> a _ <eos>
@@ -77,7 +101,7 @@ fn overrides_replace_the_values_in_between() {
 
 #[test]
 fn limits_are_errors() {
-    let model = Model::new(&common::model(&common::SMALL)).unwrap();
+    let model = Model::new(&common::model(&common::SMALL), Precision::Exact).unwrap();
     let u = utterance("a1");
     assert!(matches!(model.speak(&u, 2, &Options::default()), Err(Error::Input(_))));
     let fast = Options { speed: f32::NAN, ..Default::default() };
@@ -90,7 +114,7 @@ fn limits_are_errors() {
 }
 
 fn reader() -> Reader {
-    let mut reader = Reader::new(&common::yomi()).unwrap();
+    let mut reader = Reader::new(&common::yomi(), Precision::Exact).unwrap();
     reader.words = Words::parse(common::WORDS).unwrap();
     reader
 }
@@ -120,7 +144,7 @@ fn reads_like_chibi_runtime() {
 /// 文ごとの音声がつながる。長すぎる文は分けて読む。
 #[test]
 fn speaks_every_sentence() {
-    let (reader, model) = (reader(), Model::new(&common::model(&common::SMALL)).unwrap());
+    let (reader, model) = (reader(), Model::new(&common::model(&common::SMALL), Precision::Exact).unwrap());
     let read = |sentence: &str| Ok(reader.read(sentence, &Words::default())?.map(|r| r.utterance()));
     let mut heard = Vec::new();
     let mut shorten = |sentence: &str, symbols: &[&'static str], frames: &mut [usize]| {
@@ -155,7 +179,7 @@ fn registered_words_are_read_as_given() {
 
 #[test]
 fn the_phase_can_be_kept_still() {
-    let model = Model::new(&common::model(&common::SMALL)).unwrap();
+    let model = Model::new(&common::model(&common::SMALL), Precision::Exact).unwrap();
     let speak = |voice, phase_noise| {
         let options = Options { phase_noise, ..Default::default() };
         model.speak(&utterance("a1 _"), voice, &options).unwrap().audio

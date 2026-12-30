@@ -1,6 +1,7 @@
 //! モデル全体。読みから音の長さ、声の高さ、波形の順に決める。
 
 use crate::load::Loader;
+use crate::matrix::Precision;
 use crate::nn::{Block, Conv, Depthwise, LayerNorm, Linear, Stack, add, gelu_all};
 use crate::text::{BOS, EOS, SYMBOLS, VOWELS, id, is_phone};
 use crate::vocoder::{Noise, Vocoder, fade_edges};
@@ -103,12 +104,12 @@ impl Loader<'_> {
         let turned = (0..taps).flat_map(|k| (0..width).map(move |c| (c, k)));
         Ok(Depthwise {
             weight: turned.map(|(c, k)| weight[c * taps + k]).collect(),
-            bias: self.0.tensor(&format!("{name}.bias"), &[width])?,
+            bias: self.file.tensor(&format!("{name}.bias"), &[width])?,
         })
     }
 
     fn stack(&self, name: &str, layers: &str, c: &Config) -> Result<Stack, Error> {
-        let (width, layers) = (c.channels, self.0.u32(&format!("chibi-tts.{layers}"))?);
+        let (width, layers) = (c.channels, self.file.u32(&format!("chibi-tts.{layers}"))?);
         let block = |k: u32| {
             let at = format!("{name}.blocks.{k}");
             Ok(Block {
@@ -235,7 +236,7 @@ pub struct Stages {
 
 impl Model {
     /// chibi-runtime 用に公開されている GGUF ファイル(レイアウト 2)の中身から作る。
-    pub fn new(file: &[u8]) -> Result<Self, Error> {
+    pub fn new(file: &[u8], precision: Precision) -> Result<Self, Error> {
         let g = Gguf::read(file)?;
         g.require_model("chibi-tts")?;
         g.require("chibi-tts.input.layout", "ja-l1-1")?;
@@ -249,7 +250,7 @@ impl Model {
         }
 
         let c = Config::read(&g)?;
-        let load = Loader(&g);
+        let load = Loader { file: &g, precision };
         let (width, voices) = (c.channels, c.voices.len());
         let predictor = g.u32("chibi-tts.predictor_channels")? as usize;
         if predictor == 0 {

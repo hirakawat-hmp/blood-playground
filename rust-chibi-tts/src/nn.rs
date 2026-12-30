@@ -1,7 +1,7 @@
 //! モデルの部品。値はどれも [行, 幅] を行ごとに並べたもの。
 
-use crate::math::{exp, gelu};
-use crate::matrix::Packed;
+use crate::math::{gelu, sum};
+use crate::matrix::{Packed, Precision};
 
 pub struct Linear {
     pub weight: Packed,
@@ -53,31 +53,6 @@ impl LayerNorm {
                 *v = (*v - mean) * scale * w + b;
             }
         }
-    }
-}
-
-/// `f` を通した値の合計。16 個の小計に分けて足し、SIMD にする。
-#[inline(always)]
-fn sum(x: &[f32], f: impl Fn(f32) -> f32) -> f32 {
-    let mut lanes = [0f32; 16];
-    let (chunks, rest) = x.as_chunks::<16>();
-    let rest: f32 = rest.iter().map(|v| f(*v)).sum();
-    for chunk in chunks {
-        for (lane, v) in lanes.iter_mut().zip(chunk) {
-            *lane += f(*v);
-        }
-    }
-    lanes.iter().sum::<f32>() + rest
-}
-
-fn softmax(row: &mut [f32], scale: f32) {
-    let top = row.iter().fold(f32::NEG_INFINITY, |top, v| top.max(*v));
-    for v in row.iter_mut() {
-        *v = exp((*v - top) * scale);
-    }
-    let inverse = 1.0 / sum(row, |v| v);
-    for v in row {
-        *v *= inverse;
     }
 }
 
@@ -138,6 +113,8 @@ pub struct Attention {
     /// k と v を並べて作る。
     pub kv: Linear,
     pub out: Linear,
+    /// q、k、v どうしの掛け算の計算方法
+    pub precision: Precision,
     pub heads: usize,
 }
 
@@ -168,16 +145,14 @@ impl Attention {
         for first in (0..channels).step_by(width) {
             gather(&q, channels, first, &mut queries);
             gather(&kv, 2 * channels, first, &mut keys);
-            let keys = Packed::new(width, count, |i, t| keys[t * width + i]);
-            let values = Packed::new(count, width, |t, i| kv[(2 * t + 1) * channels + first + i]);
+            let keys = Packed::new(width, count, self.precision, |i, t| keys[t * width + i]);
+            let values =
+                Packed::new(count, width, self.precision, |t, i| kv[(2 * t + 1) * channels + first + i]);
             for (s, queries) in queries.chunks(STRIP * width).enumerate() {
                 let rows = queries.len() / width;
                 let (scores, strip) = (&mut scores[..rows * count], &mut strip[..rows * width]);
                 keys.multiply(queries, scores);
-                for row in scores.chunks_exact_mut(count) {
-                    softmax(row, scale);
-                }
-                values.multiply(scores, strip);
+                values.mix(scores, scale, strip);
                 for (r, row) in strip.chunks_exact(width).enumerate() {
                     mixed[(s * STRIP + r) * channels + first..][..width].copy_from_slice(row);
                 }
@@ -270,7 +245,7 @@ mod tests {
     #[test]
     fn conv_pads_with_zeros() {
         // 幅 1、3 行分の重み 1、10、100
-        let weight = Packed::new(3, 1, |i, _| [1.0, 10.0, 100.0][i]);
+        let weight = Packed::new(3, 1, Precision::Exact, |i, _| [1.0, 10.0, 100.0][i]);
         let conv = Conv { linear: Linear { weight, bias: vec![0.5] }, taps: 3 };
         assert_eq!(conv.apply(&[1.0, 2.0, 3.0], 3), [210.5, 321.5, 32.5]);
         let depthwise = Depthwise { weight: vec![1.0, 10.0, 100.0], bias: vec![0.5] };
@@ -286,13 +261,5 @@ mod tests {
             let want = if i % 2 == 0 { -1.0 } else { 3.0 };
             assert!((v - want).abs() < 1e-4, "{v}");
         }
-    }
-
-    #[test]
-    fn softmax_sums_to_one() {
-        let mut row = vec![0.0, 2.0f32.ln(), -1000.0];
-        softmax(&mut row, 1.0);
-        assert!((row[0] - 1.0 / 3.0).abs() < 1e-6 && (row[1] - 2.0 / 3.0).abs() < 1e-6);
-        assert!(row[2] < 1e-30);
     }
 }

@@ -26,6 +26,7 @@ mod words;
 
 pub use error::Error;
 pub use kana::Reading;
+pub use matrix::Precision;
 pub use model::{ChangeFrames, Model, Options, Overrides, Speech, Stages, Utterance};
 pub use reader::Reader;
 pub use words::Words;
