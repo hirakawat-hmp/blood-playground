@@ -32,6 +32,8 @@ const USAGE: &str = "\
 
 計算
   --threads <数>           同時に作る文の数(既定: CPU の数)。できる音声は変わらない
+  --bf16                   16 ビット小数に分けて速く計算する。結果は 32 ビット小数とほとんど同じ。
+                           AMX-BF16 がない CPU では、32 ビット小数のまま計算する
   --rounded                8 ビットに丸めて速く計算する。結果は少し変わる。
                            AVX-512 VNNI がない CPU では、かえって遅い
 
@@ -81,6 +83,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
             "--no-dictionary" => use_dictionary = false,
             "--read" => only_read = true,
             "--rounded" => precision = Precision::Rounded,
+            "--bf16" => precision = Precision::Halves,
             _ if !arg.starts_with("--") => texts.push(arg),
             _ => {
                 let value = args.next().ok_or_else(|| format!("{arg} の値がありません"))?;

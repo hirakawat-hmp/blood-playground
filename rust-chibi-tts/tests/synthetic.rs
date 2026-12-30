@@ -76,6 +76,24 @@ fn rounding_changes_the_values_only_a_little() {
 }
 
 #[test]
+fn splitting_into_halves_hardly_changes_the_values() {
+    let u = utterance("ko1 N2 ni2 chi2 wa2 _ se1 ka2 i3 _");
+    let speak = |precision| {
+        let model = Model::new(&common::model(&common::SMALL), precision).unwrap();
+        model.speak(&u, 0, &Options::default()).unwrap().stages
+    };
+    let (exact, halves) = (speak(Precision::Exact), speak(Precision::Halves));
+    assert_eq!(exact.durations, halves.durations);
+    for (name, a, b) in
+        [("hidden", &exact.hidden, &halves.hidden), ("acoustic", &exact.acoustic, &halves.acoustic)]
+    {
+        let power = |values: &mut dyn Iterator<Item = f32>| values.map(|v| v * v).sum::<f32>();
+        let error = power(&mut a.iter().zip(b).map(|(a, b)| a - b)) / power(&mut a.iter().copied());
+        assert!(error.sqrt() < 1e-4, "{name}: {}", error.sqrt());
+    }
+}
+
+#[test]
 fn overrides_replace_the_values_in_between() {
     let model = Model::new(&common::model(&common::SMALL), Precision::Exact).unwrap();
     let (u, options) = (utterance("a1 _"), Options::default());

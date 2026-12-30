@@ -1,7 +1,7 @@
 //! モデルの部品。値はどれも [行, 幅] を行ごとに並べたもの。
 
 #[cfg(target_arch = "x86_64")]
-use crate::avx512::Avx512;
+use crate::avx512::{Avx512, halves::Bf16};
 use crate::math::{gelu, sum};
 use crate::matrix::{After, Packed, Precision};
 use crate::simd::wide;
@@ -22,6 +22,10 @@ impl Linear {
     fn write(&self, x: &[f32], after: After, out: &mut [f32]) {
         #[cfg(target_arch = "x86_64")]
         if let (Packed::Rounded(weight), Some(cpu)) = (&self.weight, Avx512::find()) {
+            return cpu.multiply(weight, x, &self.bias, after, out);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Packed::Halves(weight, cpu) = &self.weight {
             return cpu.multiply(weight, x, &self.bias, after, out);
         }
         if after == After::Add {
@@ -164,18 +168,26 @@ impl Attention {
         let (rows, count) = (x.len() / channels, memory.len() / channels);
         let (q, kv) = (self.q.apply(x, rows), self.kv.apply(memory, count));
         #[cfg(target_arch = "x86_64")]
-        if self.precision == Precision::Rounded
-            && let Some(cpu) = Avx512::find()
-            && let Some(mixed) = cpu.attend(&q, &kv, channels, self.heads, turns)
         {
-            return self.out.apply(&mixed, rows);
+            let fast = match self.precision {
+                Precision::Exact => None,
+                Precision::Rounded => {
+                    Avx512::find().and_then(|cpu| cpu.attend(&q, &kv, channels, self.heads, turns))
+                }
+                Precision::Halves => {
+                    Bf16::find().and_then(|cpu| cpu.attend(&q, &kv, channels, self.heads, turns))
+                }
+            };
+            if let Some(mixed) = fast {
+                return self.out.apply(&mixed, rows);
+            }
         }
         self.out.apply(&attend(&q, &kv, channels, self.heads, turns, self.precision), rows)
     }
 }
 
 /// head ごとに、`q` [行, 幅] の各行から `kv` [行, 幅 × 2] を見る。
-fn attend(
+pub fn attend(
     q: &[f32],
     kv: &[f32],
     channels: usize,

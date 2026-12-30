@@ -11,6 +11,7 @@ use crate::nn::Turns;
 use crate::simd::{Group, WIDE};
 use crate::vocoder::Filter;
 
+pub mod halves;
 mod wave;
 
 /// 一度に進める行の数。AMX のレジスター 2 枚分。
@@ -85,6 +86,18 @@ fn splat(v: f32) -> __m512 {
 fn load(x: &[f32; 16]) -> __m512 {
     // SAFETY: 16 個あることは型で決まっている
     unsafe { _mm512_loadu_ps(x.as_ptr()) }
+}
+
+/// `x` の先頭の 16 個。足りないところは 0。
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni")]
+fn load_part(x: &[f32]) -> __m512 {
+    if let Some(x) = x.first_chunk() {
+        return load(x);
+    }
+    let mut part = [0f32; 16];
+    part[..x.len()].copy_from_slice(x);
+    load(&part)
 }
 
 #[inline]
@@ -287,18 +300,24 @@ fn multiply(w: &Rounded, x: &[f32], bias: &[f32], after: After, out: &mut [f32])
                 for ((sums, out), scale) in sums.0.iter().zip(out.chunks_exact_mut(w.outputs)).zip(&scale) {
                     let v = restore(&sums.as_chunks().0[half], *scale, step, total);
                     let v = _mm512_add_ps(v, bias);
-                    let out = &mut out.as_chunks_mut().0[at];
-                    let v = match after {
-                        After::Write => v,
-                        After::Gelu => gelu(v),
-                        After::Relu => _mm512_max_ps(v, _mm512_setzero_ps()),
-                        After::Add => _mm512_add_ps(load(out), v),
-                    };
-                    store(out, v);
+                    finish(after, v, &mut out.as_chunks_mut().0[at]);
                 }
             }
         }
     }
+}
+
+/// `v` を `after` のとおりに書く。
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni")]
+fn finish(after: After, v: __m512, out: &mut [f32; 16]) {
+    let v = match after {
+        After::Write => v,
+        After::Gelu => gelu(v),
+        After::Relu => _mm512_max_ps(v, _mm512_setzero_ps()),
+        After::Add => _mm512_add_ps(load(out), v),
+    };
+    store(out, v);
 }
 
 /// 整数の積を小数に戻す。
