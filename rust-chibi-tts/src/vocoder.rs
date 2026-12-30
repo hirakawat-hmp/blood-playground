@@ -1,0 +1,348 @@
+//! フレームごとの特徴から波形を作る。声の高さで並べたパルスと雑音を、それぞれフレームごとのフィルターに通して足す。
+
+use std::f64::consts::PI;
+
+use crate::fft::Fft;
+use crate::math::{exp, sin_cos};
+use crate::model::Config;
+use crate::nn::Linear;
+
+const TWO_PI: f32 = std::f32::consts::TAU;
+
+/// フィルターの細かさ。`fft` 個の値ごとに `hop` ずつずらしてかける。
+struct Filter {
+    fft: Fft,
+    hop: usize,
+    window: Vec<f32>,
+}
+
+impl Filter {
+    fn new(size: usize, hop: usize) -> Self {
+        let hann = |n: usize| (0.5 - 0.5 * (2.0 * PI * n as f64 / size as f64).cos()) as f32;
+        Filter { fft: Fft::new(size), hop, window: (0..size).map(hann).collect() }
+    }
+
+    /// `source` を `frames` 個の区間に分けてフィルターをかけ、重ねて足す。
+    ///
+    /// `cepstrum(f, buffer)` は区間 `f` のフィルターの係数を、0 で埋めた `buffer` に書く。
+    /// `phase(f)` は、周波数ごとに足す位相。空なら足さない。
+    fn apply<'p>(
+        &self,
+        source: &[f32],
+        frames: usize,
+        cepstrum: impl Fn(usize, &mut [f32]),
+        phase: impl Fn(usize) -> &'p [f32],
+    ) -> Vec<f32> {
+        let size = self.fft.size();
+        let (half, hop) = (size / 2, self.hop);
+        // 前後に窓の半分ずつの余白を置く。区間は 2 つずつ逆変換するので、奇数なら 1 つ分多く取る
+        let padded: Vec<f32> = std::iter::repeat_n(0.0, half)
+            .chain(source.iter().copied())
+            .chain(std::iter::repeat(0.0))
+            .take(frames * hop + size)
+            .collect();
+        let mut sum = vec![0f32; (frames + 1) * hop + size];
+        let (mut re, mut im) = (vec![0f32; size], vec![0f32; size]);
+        let mut spectra = [(); 2].map(|()| (vec![0f32; half + 1], vec![0f32; half + 1]));
+        for f in (0..frames).step_by(2) {
+            for (j, (out_re, out_im)) in spectra.iter_mut().enumerate() {
+                let f = f + j;
+                if f >= frames {
+                    out_re.fill(0.0);
+                    out_im.fill(0.0);
+                    continue;
+                }
+                // 音と係数はどちらも実数なので、実部と虚部に入れて 1 回で変換し、あとで分ける
+                for ((v, x), w) in re.iter_mut().zip(&padded[f * hop..]).zip(&self.window) {
+                    *v = x * w;
+                }
+                im.fill(0.0);
+                cepstrum(f, &mut im);
+                self.fft.forward(&mut re, &mut im);
+                let phase = phase(f);
+                for k in 0..=half {
+                    let m = (size - k) % size;
+                    let (a, b) = ((re[k] + re[m]) * 0.5, (im[k] - im[m]) * 0.5);
+                    let (gain, angle) = ((im[k] + im[m]) * 0.5, (re[m] - re[k]) * 0.5);
+                    let gain = exp(gain.clamp(-14.0, 6.0));
+                    let (sin, cos) = sin_cos(angle + phase.get(k).copied().unwrap_or(0.0));
+                    out_re[k] = gain * (a * cos - b * sin);
+                    out_im[k] = gain * (a * sin + b * cos);
+                }
+                // 実数の波形では、両端の周波数に虚部がない
+                (out_im[0], out_im[half]) = (0.0, 0.0);
+            }
+            // 2 区間の波形を実部と虚部に入れて、1 回で逆変換する。共役をとると、順変換で逆変換ができる
+            let [(xr, xi), (yr, yi)] = &spectra;
+            for k in 0..=half {
+                re[k] = xr[k] - yi[k];
+                im[k] = -(xi[k] + yr[k]);
+            }
+            for k in 1..half {
+                re[size - k] = xr[k] + yi[k];
+                im[size - k] = xi[k] - yr[k];
+            }
+            self.fft.forward(&mut re, &mut im);
+            let scale = 1.0 / size as f32;
+            for ((s, v), w) in sum[f * hop..].iter_mut().zip(&re).zip(&self.window) {
+                *s += v * scale * w;
+            }
+            for ((s, v), w) in sum[(f + 1) * hop..].iter_mut().zip(&im).zip(&self.window) {
+                *s -= v * scale * w;
+            }
+        }
+        // 窓を 2 回かけた分を割り戻す
+        let mut weight = vec![0f32; frames * hop + size];
+        for f in 0..frames {
+            for (total, w) in weight[f * hop..].iter_mut().zip(&self.window) {
+                *total += w * w;
+            }
+        }
+        let body = half..half + source.len();
+        sum[body.clone()].iter().zip(&weight[body]).map(|(s, w)| s / w).collect()
+    }
+}
+
+pub struct Vocoder {
+    harmonic: Linear,
+    noise: Linear,
+    harmonic_filter: Filter,
+    noise_filter: Filter,
+}
+
+/// 雑音のもとになる標準正規乱数。
+pub struct Noise {
+    /// 1 サンプルに 1 つ。
+    pub breath: Vec<f32>,
+    /// 位相を揺らす雑音。揺らさない声では空。
+    pub phase: Vec<f32>,
+}
+
+impl Noise {
+    pub fn new(c: &Config, voice: usize, frames: usize, seed: u32) -> Self {
+        let phase = if c.phase_noise[voice] > 0.0 { phase_len(c, frames) } else { 0 };
+        Noise { breath: gaussian(frames * c.hop, seed), phase: gaussian(phase, seed.wrapping_add(104_729)) }
+    }
+}
+
+/// 位相を揺らすのに要る乱数の数。
+fn phase_len(c: &Config, frames: usize) -> usize {
+    (frames * (c.hop / c.synth_hop) + 3 + 2 * c.phase_noise_smooth) * (c.synth_fft / 2 + 1)
+}
+
+impl Vocoder {
+    pub fn new(c: &Config, harmonic: Linear, noise: Linear) -> Self {
+        let harmonic_filter = Filter::new(c.synth_fft, c.synth_hop);
+        Vocoder { harmonic, noise, harmonic_filter, noise_filter: Filter::new(c.noise_fft, c.noise_hop) }
+    }
+
+    /// `hidden` は [フレーム, 幅]、`f0` はフレームごとの声の高さ(Hz)。
+    pub fn apply(&self, c: &Config, hidden: &[f32], f0: &[f32], voice: usize, noise: &Noise) -> Vec<f32> {
+        let frames = f0.len();
+        assert!(noise.breath.len() == frames * c.hop);
+        let lifter = |i: usize| if i == 0 { 2.0 } else { 1.0 / (1.0 + i as f32 / 4.0) };
+
+        // パルス。フィルターの形は隣のフレームとの中間にし、音量だけを区間ごとに変える
+        let steps = c.hop / c.synth_hop;
+        let shapes = self.harmonic.apply(hidden, frames);
+        let shape = |t: usize| &shapes[t * self.harmonic.bias.len()..][..self.harmonic.bias.len()];
+        let bins = c.synth_fft / 2 + 1;
+        let sway = if noise.phase.is_empty() {
+            Vec::new()
+        } else {
+            assert!(noise.phase.len() == phase_len(c, frames));
+            phase_field(c, &noise.phase, c.phase_noise[voice])
+        };
+        let pulses = pulse_train(f0, c.sample_rate, c.hop, c.harmonic_limit);
+        let mut wave = self.harmonic_filter.apply(
+            &pulses,
+            steps * frames + 3,
+            |f, out| {
+                let f = f.min(steps * frames - 1);
+                let (here, next) = (shape(f / steps), shape(((f + 1) / steps).min(frames - 1)));
+                for i in 0..c.cep_causal {
+                    out[i] = 0.5 * (here[i] + next[i]) * lifter(i);
+                }
+                for i in 0..c.cep_anti {
+                    let at = c.cep_causal + i;
+                    out[c.synth_fft - 1 - i] = 0.5 * (here[at] + next[at]) * lifter(i + 1);
+                }
+                out[0] += here[c.cep_causal + c.cep_anti + f % steps];
+            },
+            |f| if sway.is_empty() { &[] } else { &sway[f * bins..][..bins] },
+        );
+
+        // 息や子音の雑音
+        let steps = c.hop / c.noise_hop;
+        let shapes = self.noise.apply(hidden, frames);
+        let shape = |t: usize| &shapes[t * self.noise.bias.len()..][..self.noise.bias.len()];
+        let breath = self.noise_filter.apply(
+            &noise.breath,
+            steps * frames + 3,
+            |f, out| {
+                let f = f.min(steps * frames - 1);
+                let here = shape(f / steps);
+                for i in 0..c.noise_cep {
+                    out[i] = here[i] * lifter(i);
+                }
+                out[0] += here[c.noise_cep + f % steps];
+            },
+            |_| &[],
+        );
+        crate::nn::add(&mut wave, &breath);
+        wave
+    }
+}
+
+/// `f0` の高さで並ぶパルス。`limit × sample_rate` より上の倍音は入れない。
+fn pulse_train(f0: &[f32], sample_rate: f32, hop: usize, limit: f32) -> Vec<f32> {
+    // 位相は、1 周を 2^24 に分けた整数でフレームをまたぐ。誤差がたまらない
+    const CYCLE: u32 = 1 << 24;
+    let knots: Vec<f32> = f0.iter().map(|hz| hz.max(1.0).ln()).collect();
+    let mut wave = vec![0f32; f0.len() * hop];
+    let (mut frequency, mut cycles) = (vec![0f32; hop], vec![0f32; hop]);
+    let mut carried = 0u32;
+    for (t, out) in wave.chunks_exact_mut(hop).enumerate() {
+        let (here, next) = (knots[t], knots[(t + 1).min(knots.len() - 1)]);
+        for (n, f) in frequency.iter_mut().enumerate() {
+            let ramp = n as f32 / hop as f32;
+            *f = exp(here * (1.0 - ramp) + next * ramp);
+        }
+        // PyTorch の cumsum と同じく、64 ビットで足して 32 ビットに丸める
+        let mut total = 0f64;
+        for (cycle, f) in cycles.iter_mut().zip(&frequency) {
+            total += f64::from(f / sample_rate);
+            *cycle = total as f32;
+        }
+        let start = carried as f32 / CYCLE as f32;
+        for ((o, cycle), f) in out.iter_mut().zip(&cycles).zip(&frequency) {
+            let cycle = cycle + start;
+            let theta = TWO_PI * (cycle - cycle.floor());
+            let harmonics = (limit * sample_rate / f).max(1.0);
+            let whole = harmonics.floor();
+            let below = 2.0 * sin_cos(theta / 2.0).0;
+            let peak = sin_cos((whole + 0.5) * theta).0 / below - 0.5;
+            let core = if below.abs() < 1e-6 { whole } else { peak };
+            let top = (harmonics - whole) * sin_cos((whole + 1.0) * theta).1;
+            *o = (core + top) * (2.0 / harmonics).sqrt();
+        }
+        let last = cycles[hop - 1];
+        let step = ((last - last.floor()) * CYCLE as f32).round_ties_even() as u32;
+        carried = (carried + step) % CYCLE;
+    }
+    wave
+}
+
+/// 位相の揺れ [区間, 周波数]。`white` を時間方向になめらかにし、高い周波数ほど大きくする。
+fn phase_field(c: &Config, white: &[f32], depth: f32) -> Vec<f32> {
+    let bins = c.synth_fft / 2 + 1;
+    let width = 2 * c.phase_noise_smooth + 1;
+    let hann = |n: usize| 0.5 - 0.5 * (2.0 * PI * (n + 1) as f64 / (width + 2) as f64).cos();
+    let norm = (0..width).map(|n| hann(n).powi(2)).sum::<f64>().sqrt();
+    let kernel: Vec<f32> = (0..width).map(|n| (hann(n) / norm) as f32).collect();
+    let ramp = |k: usize| {
+        let hz = k as f32 * (c.sample_rate / c.synth_fft as f32);
+        ((hz - c.phase_noise_start) / (c.phase_noise_full - c.phase_noise_start)).clamp(0.0, 1.0)
+    };
+    let ramp: Vec<f32> = (0..bins).map(|k| depth * ramp(k)).collect();
+    let mut field = vec![0f32; white.len() - (width - 1) * bins];
+    for (s, row) in field.chunks_exact_mut(bins).enumerate() {
+        for (j, weight) in kernel.iter().enumerate() {
+            for (o, v) in row.iter_mut().zip(&white[(s + j) * bins..]) {
+                *o += weight * v;
+            }
+        }
+        for (o, r) in row.iter_mut().zip(&ramp) {
+            *o *= r;
+        }
+    }
+    field
+}
+
+/// 最初と最後の記号の区間を、だんだん音が出て、だんだん消えるようにする。`lead` と `trail` はそのサンプル数。
+pub fn fade_edges(wave: &mut [f32], lead: usize, trail: usize) {
+    // 区間の最初の 1/4 は無音にし、次の 1/4 で音量を上げる
+    let gain = |from_edge: f32, length: usize| {
+        let quarter = length as f32 / 4.0;
+        if quarter == 0.0 {
+            return 1.0;
+        }
+        let x = ((from_edge - quarter) / quarter.max(1.0)).clamp(0.0, 1.0);
+        0.5 - 0.5 * (std::f32::consts::PI * x).cos()
+    };
+    let samples = wave.len();
+    for (n, v) in wave.iter_mut().enumerate().take(lead / 2 + 1) {
+        *v *= gain(n as f32, lead);
+    }
+    for (n, v) in wave.iter_mut().enumerate().skip(samples.saturating_sub(trail / 2 + 1)) {
+        *v *= gain((samples - n) as f32, trail);
+    }
+}
+
+/// 標準正規乱数。chibi-runtime と同じ作り方なので、同じ `seed` なら同じ雑音になる(PyTorch とは違う)。
+fn gaussian(count: usize, seed: u32) -> Vec<f32> {
+    // 0 以上 1 未満の k 番目の乱数(mulberry32)
+    let uniform = |k: u32| {
+        let state = seed.wrapping_add(0x9E37_79B9).wrapping_add(0x6D2B_79F5u32.wrapping_mul(k + 1));
+        let mut z = (state ^ (state >> 15)).wrapping_mul(state | 1);
+        z ^= z.wrapping_add((z ^ (z >> 7)).wrapping_mul(z | 61));
+        ((z ^ (z >> 14)) >> 8) as f32 / 16_777_216.0
+    };
+    // Box-Muller 法で、2 つずつ作る
+    let mut out = vec![0f32; count.next_multiple_of(2)];
+    for (k, pair) in (0u32..).step_by(2).zip(out.as_chunks_mut::<2>().0) {
+        let radius = (-2.0 * (1.0 - uniform(k)).ln()).sqrt();
+        let (sin, cos) = sin_cos(TWO_PI * uniform(k + 1));
+        pair[0] = radius * cos;
+        pair[1] = radius * sin;
+    }
+    out.truncate(count);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_filter_keeps_the_sound() {
+        let source: Vec<f32> = (0..256).map(|n| ((n * 37 % 101) as f32 - 50.0) / 50.0).collect();
+        // 区間の数が奇数のときと偶数のとき
+        for (length, frames) in [(256, 19), (240, 18)] {
+            let got = Filter::new(64, 16).apply(&source[..length], frames, |_, _| {}, |_| &[]);
+            assert_eq!(got.len(), length);
+            for (a, b) in got.iter().zip(&source) {
+                assert!((a - b).abs() < 1e-5, "{a} {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn pulses_repeat_at_f0_with_unit_power() {
+        // 周期はちょうど 100 サンプル
+        let wave = pulse_train(&[240.0; 40], 24_000.0, 256, 0.47);
+        for n in 5000..5100 {
+            assert!((wave[n] - wave[n + 100]).abs() < 0.02, "{n}");
+        }
+        let power = wave[5000..10_000].iter().map(|v| v * v).sum::<f32>() / 5000.0;
+        assert!((power - 1.0).abs() < 0.01, "{power}");
+    }
+
+    #[test]
+    fn noise_is_standard_normal() {
+        let noise = gaussian(1_000_001, 7);
+        assert_eq!(noise.len(), 1_000_001);
+        let mean = noise.iter().map(|v| f64::from(*v)).sum::<f64>() / 1e6;
+        let variance = noise.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / 1e6;
+        assert!(mean.abs() < 0.005 && (variance - 1.0).abs() < 0.01, "{mean} {variance}");
+    }
+
+    #[test]
+    fn edges_fade() {
+        let mut wave = vec![1.0; 1000];
+        fade_edges(&mut wave, 400, 200);
+        assert!(wave[..=100].iter().chain(&wave[950..]).all(|v| *v == 0.0));
+        assert!((wave[150] - 0.5).abs() < 1e-6 && (wave[925] - 0.5).abs() < 1e-6);
+        assert!(wave[200..=900].iter().all(|v| *v == 1.0));
+    }
+}
