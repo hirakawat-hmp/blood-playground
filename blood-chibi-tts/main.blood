@@ -4,7 +4,7 @@ const USAGE: str = "使い方:
   blood_chibi_tts speak <モデルのフォルダ> <出力.wav> <文章>  音声を作り、読みと、記号ごとの長さを表示する
   blood_chibi_tts read <モデルのフォルダ> <文>...            読みを 1 行ずつ JSON で表示する
   blood_chibi_tts check <モデルのフォルダ> <reference>       本家の途中の数値と比べる
-  blood_chibi_tts bench <モデルのフォルダ> <bench.tsv>       速さを測る
+  blood_chibi_tts bench <モデルのフォルダ> <bench.tsv>       速さを測る。最後に tts か yomi を付けると、声か読みのモデルだけを読み込む
 
 speak のオプション:
   --voice <名前>         声(既定は最初の声)
@@ -146,6 +146,25 @@ priv fn median(mut times: Vec<u64>) -> (f64, str) {
     (ms, std.text.join([std.text.show((t + 500000) / 1000000) for t in kept], " "))
 }
 
+/// 読みのモデルだけを読み込んで、決めた 15 文を読む時間を測る
+priv fn bench_reader(a: Arguments) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, BadInput, BadModel } {
+    let r = a.reader()?
+    let texts = [line.split("\t")[0].clone() for line in std.sys.Fs.read_text(a.words[2])?.trim().lines()]
+    let times: Vec<u64> = []
+    for _ in 0..6 {
+        let start = std.perf.now_ns()
+        for text in texts {
+            try { r.read(text, Words.new())? } catch {
+                TooLong {} => fail BadInput { why: "長すぎて、1 回では読めません: $text" }
+                BadInput { why } => fail BadInput { why }
+            }
+        }
+        times.push(std.perf.now_ns() - start)
+    }
+    let (ms, all) = median(mut times)
+    std.sys.Stdio.write_out("読み: 中央値 $ms ms($all)\n")?
+}
+
 /// 決めた 15 文を続けて処理する時間を、声と読みのモデルそれぞれで測る
 priv fn bench(a: Arguments) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, BadInput, BadModel } {
     let m = a.model()?
@@ -169,6 +188,7 @@ priv fn bench(a: Arguments) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.
     let (ms, all) = median(mut times)
     let seconds = samples.to_f64() / m.sample_rate().to_f64()
     std.sys.Stdio.write_out("声: 音声 ${std.f64.round(seconds * 100.0) / 100.0} 秒、中央値 $ms ms($all)、${std.f64.round(seconds * 1000.0 / ms)} 倍速\n")?
+    if a.words.len() == 4 { return }
 
     let s = Speaker { model: move m, reader: a.reader()? }
     let times: Vec<u64> = []
@@ -196,7 +216,9 @@ priv fn run(list: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.s
         read(a)?
     } else if command == "check" && count == 3 {
         std.sys.Stdio.write_out(compare(a.model()?, a.words[2])?)?
-    } else if command == "bench" && count == 3 {
+    } else if command == "bench" && count == 4 && a.words[3] == "yomi" {
+        bench_reader(a)?
+    } else if command == "bench" && (count == 3 || count == 4 && a.words[3] == "tts") {
         bench(a)?
     } else {
         std.sys.Stdio.eprintln(USAGE)

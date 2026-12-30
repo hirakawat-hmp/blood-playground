@@ -27,14 +27,22 @@
 
 ## 計測
 
-- 声のモデルを測る。入力は `bench.tsv`、重みは int4、声は `yamato`、話速 1、高さの変更なし。乱数の種は行番号(0 から)で、乱数を作る時間も含める。
+- 声のモデルの入力は `bench.tsv`、重みは int4、声は `yamato`、話速 1、高さの変更なし。乱数の種は行番号(0 から)で、乱数を作る時間も含める。
+- 読みのモデルは、同じ 15 文を英単語の辞書ありで読む。
 - 1 スレッド。15 文を続けて合成する時間を 1 回とし、最初の 1 回を捨てて 5 回の中央値を取る。モデルの読み込みと WAV の書き出しは含めない。
 - 比べる実装は同じマシンで続けて、できれば交互に動かす。CPU 専用の命令を使ってよい。
 - 「何倍速か」は、できた音声の長さをかかった時間で割った値。
 
-本家は次のように測る。PyTorch 版は `make.sh` の最後に表示される。`upstream.mjs` は、同じ 15 文を読みのモデル(辞書あり)で読む時間も測る。
+- 最大メモリは、声か読みのモデルだけを読み込んだプロセスの RSS の最大値。`peak.py` で測る。Python や Node.js の本体の分は、モデルを読み込む前の値として別に表示する。
+
+本家は次のように測る。
 
 ```sh
-# chibi-runtime を clone し、その README のとおり node tools/build.mjs で tts と yomi をビルドしておく
-node upstream.mjs ../../chibi-runtime data
+# chibi-runtime(WebAssembly)。clone し、その README のとおり node tools/build.mjs で tts と yomi をビルドしておく。
+# relaxed は 8 ビットに丸める計算、simd は 32 ビット小数
+python3 peak.py node upstream.mjs ../../chibi-runtime data tts relaxed
+
+# PyTorch 版。<重み> は Hugging Face の chibi-tts か chibi-yomi の、model.safetensors と config.json があるフォルダ
+uv sync --locked --project ../../chibi-runtime/reference/tts
+python3 peak.py ../../chibi-runtime/reference/tts/.venv/bin/python upstream.py <重み> data tts
 ```

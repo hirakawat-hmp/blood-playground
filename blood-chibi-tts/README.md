@@ -55,18 +55,29 @@ BLOOD_CPU=native blood build --release -o chibi
 
 ## 速さ
 
-`./chibi bench <モデルのフォルダ> <bench.tsv>` で測る。条件は [chibi-tts-bench](../chibi-tts-bench) を参照。
+`./chibi bench <モデルのフォルダ> <bench.tsv>` で測る。最後に `tts` か `yomi` を付けると、そのモデルだけを測る。条件は [chibi-tts-bench](../chibi-tts-bench) を参照。
 
-Intel Xeon 2.10 GHz(AVX512 VNNI あり)、1 スレッド、15 文(音声 55.9 秒)。4 つを交互に 3 周動かした値の中央値。クラウドの仮想マシンで、同じプログラムでも 4 割ほど揺れる。
+Intel Xeon 2.10 GHz(AVX512 VNNI あり)、1 スレッド、15 文(音声 55.9 秒)。声と読みを別のプロセスで動かし、全部を交互に 5 周した値の中央値。クラウドの仮想マシンで、同じプログラムでも 4 割ほど揺れる。
 
-| | 声のモデル | 読みのモデル |
-| --- | --- | --- |
-| 本家の chibi-runtime(WebAssembly、relaxed SIMD、Node.js 22) | 2,143 ms(26 倍速) | 442 ms |
-| この実装(8 ビットに丸める、`BLOOD_CPU=sapphirerapids`) | 451 ms(124 倍速) | 58 ms |
-| この実装(32 ビット小数、`BLOOD_CPU=sapphirerapids`) | 809 ms(69 倍速) | 172 ms |
-| この実装(32 ビット小数、既定の x86-64-v3) | 895 ms(62 倍速) | 242 ms |
+| 声のモデル | 計算 | 時間 | 最大メモリ |
+| --- | --- | --- | --- |
+| 本家の PyTorch 版 | 32 ビット小数 | 1,058 ms(52 倍速) | 676 MiB(うち読み込む前 513) |
+| 本家の chibi-runtime(SIMD) | 32 ビット小数 | 2,499 ms(22 倍速) | 85 MiB(うち読み込む前 38) |
+| この実装(既定の x86-64-v3) | 32 ビット小数 | 920 ms(61 倍速) | 28 MiB |
+| この実装(`BLOOD_CPU=sapphirerapids`) | 32 ビット小数 | 720 ms(78 倍速) | 28 MiB |
+| 本家の chibi-runtime(relaxed SIMD) | 8 ビットに丸める | 2,040 ms(27 倍速) | 86 MiB(うち読み込む前 38) |
+| この実装(`BLOOD_CPU=sapphirerapids`) | 8 ビットに丸める | 388 ms(144 倍速) | 16 MiB |
 
-chibi-runtime は WebAssembly で動くブラウザ向けの実装で、AVX512 を使えない。言語だけの差ではない。本家の PyTorch 版(32 ビット小数、1 スレッド)の声のモデルは、同じ種類の計測で 1,046 ms だった(交互には測っていない)。
+| 読みのモデル | 計算 | 時間 | 最大メモリ |
+| --- | --- | --- | --- |
+| 本家の PyTorch 版 | 32 ビット小数 | 287 ms | 714 MiB(うち読み込む前 513) |
+| 本家の chibi-runtime(SIMD) | 32 ビット小数 | 765 ms | 74 MiB(うち読み込む前 38) |
+| この実装(既定の x86-64-v3) | 32 ビット小数 | 283 ms | 59 MiB |
+| この実装(`BLOOD_CPU=sapphirerapids`) | 32 ビット小数 | 259 ms | 59 MiB |
+| 本家の chibi-runtime(relaxed SIMD) | 8 ビットに丸める | 439 ms | 75 MiB(うち読み込む前 38) |
+| この実装(`BLOOD_CPU=sapphirerapids`) | 8 ビットに丸める | 84 ms | 31 MiB |
+
+「読み込む前」は、Python と PyTorch、または Node.js の本体の分。PyTorch は `uv.lock` のとおりの GPU 対応版で、GPU 用のライブラリも含む。PyTorch 版は公開の 32 ビット小数の重み、ほかは int4 の重みを使う。chibi-runtime は WebAssembly で動くブラウザ向けの実装で、AVX512 を使えない(Node.js 22 で計測)。PyTorch は AVX512 を使う。
 
 速くするために効いたこと:
 
