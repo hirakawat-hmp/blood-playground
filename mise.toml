@@ -32,7 +32,12 @@ verify_blood() {
 verify_rust() {
   mise exec -- cargo fmt --all --check &&
     mise exec -- cargo clippy --workspace --all-targets --locked -- -D warnings &&
-    mise exec -- cargo nextest run --workspace --locked --no-tests=pass
+    mise exec -- cargo nextest run --workspace --locked --no-tests=pass || return 1
+
+  # nextest は doctest に対応していないので、別に動かす。ライブラリがないと失敗扱いになるので、それだけは通す
+  if ! mise exec -- cargo test --doc --workspace --locked 2>&1 | tee "$out/doctest.log"; then
+    grep -q 'no library targets found' "$out/doctest.log" || return 1
+  fi
 }
 
 list() {

@@ -14,7 +14,7 @@
 | 言語 | 実行するもの |
 | --- | --- |
 | Blood | `blood check`、`blood test`、`blood build` |
-| Rust | `cargo fmt --check`、`cargo clippy`(警告も失敗にする)、`cargo nextest run` |
+| Rust | `cargo fmt --check`、`cargo clippy`(警告も失敗にする)、`cargo nextest run`、`cargo test --doc`(doctest だけ) |
 
 | 変更した場所 | 対象 |
 | --- | --- |
@@ -25,7 +25,7 @@
 - PR では、最後のコミットだけでなく PR 全体の変更を見る。途中のコミットで壊したものを見逃さないため。
 - テストがなくても失敗にはしない。
 - Blood で `entry` がないライブラリは `build` を省く。
-- Rust のドキュメント内のテスト(doctest)は、nextest が対応していないので動かない。確かめたいことは `#[test]` に書く。
+- Rust のドキュメント内のテスト(doctest)は、nextest が対応していないので `cargo test --doc` で動かす。ライブラリがないプロトタイプでは省く。
 
 ## ほかのプロトタイプを使う
 

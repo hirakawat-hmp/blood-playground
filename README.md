@@ -58,7 +58,7 @@ cargo nextest run
 cargo run
 ```
 
-- テストは `cargo test` ではなく [cargo-nextest](https://nexte.st/) で動かす。
+- テストは `cargo test` ではなく [cargo-nextest](https://nexte.st/) で動かす。ドキュメント内のテスト(doctest)だけは nextest が対応していないので、`cargo test --doc` を使う。
 - `Cargo.lock` もコミットする。CI は `--locked` で動くので、ないと失敗する。
 - クレートを分けたいときは、そのディレクトリの中でワークスペースにする。リポジトリのルートには `Cargo.toml` を置かない。
 
