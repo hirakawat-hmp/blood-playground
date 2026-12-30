@@ -146,14 +146,15 @@ fn reads_like_chibi_runtime() {
 fn speaks_every_sentence() {
     let (reader, model) = (reader(), Model::new(&common::model(&common::SMALL), Precision::Exact).unwrap());
     let read = |sentence: &str| Ok(reader.read(sentence, &Words::default())?.map(|r| r.utterance()));
-    let mut heard = Vec::new();
-    let mut shorten = |sentence: &str, symbols: &[&'static str], frames: &mut [usize]| {
+    let heard = std::sync::Mutex::new(Vec::new());
+    let shorten = |sentence: &str, symbols: &[&'static str], frames: &mut [usize]| {
         assert_eq!(symbols.len(), frames.len());
-        heard.push(sentence.to_owned());
+        heard.lock().unwrap().push(sentence.to_owned());
         frames.fill(1);
     };
     let text = format!("雨?{}", "今日は雨です、".repeat(4));
-    let spoken = speak(&model, &text, 0, &Options::default(), read, Some(&mut shorten)).unwrap();
+    let spoken = speak(&model, &text, 0, &Options::default(), 1, read, Some(&shorten)).unwrap();
+    let heard = heard.lock().unwrap().clone();
     assert_eq!(heard, ["雨?", "今日は雨です、", "今日は雨です、", "今日は雨です、", "今日は雨です、"]);
     assert_eq!(
         spoken.utterances.iter().map(|(sentence, _)| sentence).collect::<Vec<_>>(),
@@ -161,7 +162,21 @@ fn speaks_every_sentence() {
     );
     let symbols: usize = spoken.utterances.iter().map(|(_, u)| u.ids().len()).sum();
     assert_eq!(spoken.audio.len(), 256 * symbols);
-    assert_eq!(speak(&model, "", 0, &Options::default(), read, None).unwrap().audio, []);
+    assert_eq!(speak(&model, "", 0, &Options::default(), 1, read, None).unwrap().audio, []);
+
+    // 同時に作っても同じ音声になる。途中で長すぎると分かった文があっても、後ろの文の乱数はずれない
+    let slow = |sentence: &str, _: &[&'static str], frames: &mut [usize]| {
+        frames.fill(if sentence == "雨雨。" { 10_000 } else { 2 });
+    };
+    let speak = |text: &str, threads, timing| {
+        speak(&model, text, 0, &Options::default(), threads, read, Some(timing)).unwrap()
+    };
+    let text = "雨?今日は雨です。雨雨。今日は雨です。雨?";
+    let (one, four) = (speak(text, 1, &slow), speak(text, 4, &slow));
+    assert_eq!(one, four);
+    let split = one.utterances.iter().map(|(sentence, _)| sentence.as_str()).collect::<String>();
+    assert!(split.starts_with("雨?今日は雨です。雨") && one.utterances.len() > 5, "{:?}", one.utterances);
+    assert_ne!(one.audio, speak(&text.replace("雨雨。", "雨。"), 1, &slow).audio);
 }
 
 /// 登録した単語は、モデルが何と読んでも、登録したとおりになる。

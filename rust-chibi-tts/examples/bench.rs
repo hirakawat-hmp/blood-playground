@@ -5,7 +5,7 @@
 use std::fs;
 use std::time::Instant;
 
-use rust_chibi_tts::{Model, Options, Precision, Reader, Words};
+use rust_chibi_tts::{Model, Options, Precision, Reader, Words, speak};
 
 fn main() {
     let folder = std::env::args().nth(1).expect("data フォルダを指定してください");
@@ -38,6 +38,15 @@ fn main() {
     let seconds = samples as f64 / f64::from(model.sample_rate());
     println!("声: {seconds:.2} 秒の音声を {:.0} ms で作成({:.0} 倍速)", voice * 1e3, seconds / voice);
     println!("読み: {:.0} ms", median(|| drop(read_all())) * 1e3);
+
+    // ここまでは 1 スレッド。文章を渡して音声ができるまでは、文ごとに手分けできる
+    let text: String = lines.iter().map(|cells| cells[0]).collect();
+    let read = |sentence: &str| Ok(reader.read(sentence, &Words::default())?.map(|r| r.utterance()));
+    for threads in [1, std::thread::available_parallelism().map_or(1, usize::from)] {
+        let whole =
+            median(|| drop(speak(&model, &text, 0, &Options::default(), threads, read, None).unwrap()));
+        println!("読みと声、{threads} スレッド: {:.0} ms({:.0} 倍速)", whole * 1e3, seconds / whole);
+    }
 }
 
 /// 最初の 1 回を捨てた、5 回の中央値(秒)。

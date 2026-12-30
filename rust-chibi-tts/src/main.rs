@@ -31,8 +31,9 @@ const USAGE: &str = "\
   --no-peak-limit          大きすぎる音量を抑えない
 
 計算
+  --threads <数>           同時に作る文の数(既定: CPU の数)。できる音声は変わらない
   --rounded                8 ビットに丸めて速く計算する。結果は少し変わる。
-                           AVX-512 VNNI がない CPU では、かえって遅い
+                           AVX-512 VNNI も AMX もない CPU では、かえって遅い
 
 ファイル
   --output <ファイル>      書き出す WAV(既定: out.wav)
@@ -70,6 +71,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
     let (mut folder, mut output) = ("models".to_owned(), "out.wav".to_owned());
     let (mut model, mut yomi, mut dictionary, mut voice) = (None, None, None, None);
     let mut precision = Precision::Exact;
+    let mut threads = std::thread::available_parallelism().map_or(1, usize::from);
     let (mut limit, mut use_dictionary, mut only_read) = (true, true, false);
     let (mut texts, mut utterances, mut words) = (Vec::new(), Vec::new(), Words::default());
     let mut args = args.into_iter();
@@ -101,6 +103,10 @@ fn run(args: Vec<String>) -> Result<(), String> {
                     "--seed" => {
                         options.seed =
                             value.parse().map_err(|_| "--seed には 0 以上の整数を指定してください")?;
+                    }
+                    "--threads" => {
+                        let count = value.parse::<std::num::NonZeroUsize>();
+                        threads = count.map_err(|_| "--threads には 1 以上の整数を指定してください")?.get();
                     }
                     "--output" => output = value,
                     "--models" => folder = value,
@@ -157,7 +163,8 @@ fn run(args: Vec<String>) -> Result<(), String> {
     let (mut audio, utterances) = match source {
         Source::Text(text) => {
             let read = |sentence: &str| Ok(reading(sentence)?.map(|r| r.utterance()));
-            let spoken = speak(&model, &text, voice, &options, read, None).map_err(|e| e.to_string())?;
+            let spoken =
+                speak(&model, &text, voice, &options, threads, read, None).map_err(|e| e.to_string())?;
             (spoken.audio, spoken.utterances.into_iter().map(|(_, utterance)| utterance).collect())
         }
         Source::Utterances(utterances) => {
