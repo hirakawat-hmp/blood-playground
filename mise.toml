@@ -3,7 +3,7 @@ min_version = "2026.12.17"
 
 [tools]
 # Blood は 1.0 まで互換性がないので、latest にせず版を固定する
-blood = "0.0.25"
+blood = "0.0.26"
 
 # 全プロトタイプのテスト。1 つ失敗しても残りを続ける
 [tasks.test]
