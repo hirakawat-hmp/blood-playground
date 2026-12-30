@@ -33,7 +33,7 @@ const USAGE: &str = "\
 計算
   --threads <数>           同時に作る文の数(既定: CPU の数)。できる音声は変わらない
   --rounded                8 ビットに丸めて速く計算する。結果は少し変わる。
-                           AVX-512 VNNI も AMX もない CPU では、かえって遅い
+                           AVX-512 VNNI がない CPU では、かえって遅い
 
 ファイル
   --output <ファイル>      書き出す WAV(既定: out.wav)
@@ -125,19 +125,27 @@ fn run(args: Vec<String>) -> Result<(), String> {
         _ => return Err("読むものは 1 種類だけ渡してください。--read には文章が要ります".into()),
     };
 
-    // 読みを手書きで渡すときは、読みのモデルは要らない
-    let reader = match source {
-        Source::Utterances(_) => None,
-        Source::Text(_) => {
+    // 3 つのファイルを同時に読み込む。使わないものは読まない
+    let (reader, model) = std::thread::scope(|scope| {
+        let model = (!only_read).then(|| {
+            let path = model.unwrap_or_else(|| format!("{folder}/chibi-tts-int4.gguf"));
+            scope.spawn(move || Model::new(&read(&path)?, precision).map_err(|e| format!("{path}: {e}")))
+        });
+        let reader = if let Source::Text(_) = source {
+            let path = dictionary.unwrap_or_else(|| format!("{folder}/words.tsv"));
+            let dictionary = use_dictionary.then(|| scope.spawn(move || parse_words(&path)));
             let path = yomi.unwrap_or_else(|| format!("{folder}/chibi-yomi-int4.gguf"));
             let mut reader = Reader::new(&read(&path)?, precision).map_err(|e| format!("{path}: {e}"))?;
-            if use_dictionary {
-                reader.words = parse_words(&dictionary.unwrap_or_else(|| format!("{folder}/words.tsv")))?;
+            if let Some(dictionary) = dictionary {
+                reader.words = join(dictionary)?;
             }
             reader.words.extend(words);
             Some(reader)
-        }
-    };
+        } else {
+            None
+        };
+        Ok::<_, String>((reader, model.map(join).transpose()?))
+    })?;
     let reading = |sentence: &str| {
         reader.as_ref().expect("文章を読むときは、モデルを読み込んである").read(sentence, &Words::default())
     };
@@ -150,8 +158,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         return Ok(());
     }
 
-    let path = model.unwrap_or_else(|| format!("{folder}/chibi-tts-int4.gguf"));
-    let model = Model::new(&read(&path)?, precision).map_err(|e| format!("{path}: {e}"))?;
+    let model = model.expect("読むだけのとき以外は、読み込んである");
     let voice = match voice {
         None => 0,
         Some(name) => model.voices().iter().position(|v| *v == name).ok_or_else(|| {
@@ -194,6 +201,11 @@ fn run(args: Vec<String>) -> Result<(), String> {
     let seconds = audio.len() as f64 / f64::from(model.sample_rate());
     println!("{output}: {seconds:.2} 秒の音声を {:.1} ms で作成({:.0} 倍速)", took * 1e3, seconds / took);
     Ok(())
+}
+
+/// スレッドの結果。途中で止まっていたら、こちらも止まる。
+fn join<T>(thread: std::thread::ScopedJoinHandle<T>) -> T {
+    thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 fn read(path: &str) -> Result<Vec<u8>, String> {

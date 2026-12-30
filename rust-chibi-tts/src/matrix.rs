@@ -1,7 +1,7 @@
 //! 行列の掛け算。右側の行列を先に帯に並べ替えておき、左側を 6 行ずつ掛ける。
 
 use crate::math::{ROUND, exp, larger, reduce, smaller, sum};
-use crate::simd::{self, COLUMNS, Group, Integers, WIDE, wide};
+use crate::simd::{self, COLUMNS, Group, WIDE, wide};
 
 const ROWS: usize = 6;
 
@@ -12,8 +12,18 @@ pub enum Precision {
     #[default]
     Exact,
     /// 掛ける前に 8 ビットに丸め、整数で計算する。結果は少し変わる。
-    /// shortcut: 速くなるのは AVX-512 VNNI か AMX がある CPU だけ。ほかの CPU でも速さが要るなら、専用の命令で書き足す
+    /// shortcut: 速くなるのは AVX-512 VNNI がある CPU だけ。ほかの CPU でも速さが要るなら、専用の命令で書き足す
     Rounded,
+}
+
+/// 積を書く前にすること。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum After {
+    Write,
+    Gelu,
+    Relu,
+    /// 書く先にある値に足す
+    Add,
 }
 
 /// 掛け算の右側に置く [入力, 出力] の行列。
@@ -23,16 +33,17 @@ pub enum Packed {
 }
 
 impl Packed {
+    /// `fill(出力, 値)` は、その出力の入力ごとの値を書く。
     pub fn new(
         inputs: usize,
         outputs: usize,
         precision: Precision,
-        at: impl Fn(usize, usize) -> f32,
+        fill: impl Fn(usize, &mut [f32]),
     ) -> Self {
         assert!(inputs > 0 && outputs > 0);
         match precision {
-            Precision::Exact => Packed::Exact(Panels::new(inputs, outputs, at)),
-            Precision::Rounded => Packed::Rounded(Rounded::new(inputs, outputs, at)),
+            Precision::Exact => Packed::Exact(Panels::new(inputs, outputs, fill)),
+            Precision::Rounded => Packed::Rounded(Rounded::new(inputs, outputs, fill)),
         }
     }
 
@@ -78,16 +89,16 @@ pub struct Panels {
 }
 
 impl Panels {
-    fn new(inputs: usize, outputs: usize, at: impl Fn(usize, usize) -> f32) -> Self {
+    fn new(inputs: usize, outputs: usize, fill: impl Fn(usize, &mut [f32])) -> Self {
         let mut panels = Vec::with_capacity(outputs.div_ceil(COLUMNS) * inputs);
+        let mut columns = vec![0f32; COLUMNS * inputs];
         for first in (0..outputs).step_by(COLUMNS) {
-            for i in 0..inputs {
-                panels.push(std::array::from_fn(
-                    |j| {
-                        if first + j < outputs { at(i, first + j) } else { 0.0 }
-                    },
-                ));
+            let count = COLUMNS.min(outputs - first);
+            for (j, column) in columns.chunks_exact_mut(inputs).enumerate().take(count) {
+                fill(first + j, column);
             }
+            columns[count * inputs..].fill(0.0);
+            panels.extend((0..inputs).map(|i| std::array::from_fn(|j| columns[j * inputs + i])));
         }
         Panels { panels, inputs, outputs }
     }
@@ -139,13 +150,15 @@ impl Panels {
 
 /// 出力ごとに 8 ビットに丸めた行列。
 pub struct Rounded {
-    /// 帯ごとに、入力の数 / 4 だけ並ぶ。余るところは 0。
-    panels: Vec<Group>,
-    inputs: usize,
-    outputs: usize,
+    /// 帯ごとに `groups` 個並ぶ。余るところは 0。
+    pub panels: Vec<Group>,
+    /// 入力 4 つずつの組の数。64 バイトずつ読めるように、16 の倍数にする。
+    pub groups: usize,
+    pub inputs: usize,
+    pub outputs: usize,
     /// 出力ごとの、整数の 1 にあたる値と、丸めた値の合計。
-    steps: Vec<f32>,
-    sums: Vec<f32>,
+    pub steps: Vec<f32>,
+    pub sums: Vec<f32>,
 }
 
 /// 8 ビットにした行。もとの値は `low + step * バイト`。
@@ -157,15 +170,13 @@ struct Row {
 }
 
 impl Rounded {
-    fn new(inputs: usize, outputs: usize, at: impl Fn(usize, usize) -> f32) -> Self {
-        let groups = pad(inputs) / 4;
-        let mut panels = vec![[[0; 4]; WIDE]; outputs.div_ceil(WIDE) * groups];
+    fn new(inputs: usize, outputs: usize, fill: impl Fn(usize, &mut [f32])) -> Self {
+        let groups = inputs.next_multiple_of(64) / 4;
+        let mut panels = vec![Group([[0; 4]; WIDE]); outputs.div_ceil(WIDE) * groups];
         let (mut steps, mut sums) = (Vec::with_capacity(outputs), Vec::with_capacity(outputs));
         let mut column = vec![0f32; groups * 4];
         for o in 0..outputs {
-            for (i, v) in column[..inputs].iter_mut().enumerate() {
-                *v = at(i, o);
-            }
+            fill(o, &mut column[..inputs]);
             let largest = reduce(&column, 0.0, |a, b| larger(a, b.abs()));
             let step = if largest > 0.0 { largest / 127.0 } else { 1.0 };
             let mut sum = 0;
@@ -173,17 +184,17 @@ impl Rounded {
             for (group, values) in panel.iter_mut().zip(column.as_chunks::<4>().0) {
                 let rounded = values.map(|v| (v * (1.0 / step) + ROUND).to_bits() as i8);
                 sum += rounded.iter().map(|q| i32::from(*q)).sum::<i32>();
-                group[o % WIDE] = rounded;
+                group.0[o % WIDE] = rounded;
             }
             steps.push(step);
             sums.push(step * sum as f32);
         }
-        Rounded { panels, inputs, outputs, steps, sums }
+        Rounded { panels, groups, inputs, outputs, steps, sums }
     }
 
     fn multiply(&self, x: &[f32], out: &mut [f32]) {
-        let stride = pad(self.inputs);
-        let mut bytes = vec![0u8; pad_rows(x.len() / self.inputs) * stride];
+        let stride = 4 * self.groups;
+        let mut bytes = vec![0u8; x.len() / self.inputs * stride];
         let mut rows = Vec::with_capacity(x.len() / self.inputs);
         for (to, (x, bytes)) in x.chunks_exact(self.inputs).zip(bytes.chunks_exact_mut(stride)).enumerate() {
             let (step, low) = wide(|| round_row(x, bytes));
@@ -194,8 +205,8 @@ impl Rounded {
 
     /// 8 ビットでは小さな割合が消えるので、16 ビットに丸め、上位と下位を別の行として掛ける。
     fn mix(&self, scores: &[f32], scale: f32, out: &mut [f32]) {
-        let stride = pad(self.inputs);
-        let mut bytes = vec![0u8; pad_rows(2 * (scores.len() / self.inputs)) * stride];
+        let stride = 4 * self.groups;
+        let mut bytes = vec![0u8; 2 * (scores.len() / self.inputs) * stride];
         let mut rows = Vec::with_capacity(2 * (scores.len() / self.inputs));
         let mut whole = vec![0u32; self.inputs];
         let lines = scores.chunks_exact(self.inputs).zip(bytes.chunks_exact_mut(2 * stride));
@@ -211,11 +222,8 @@ impl Rounded {
     /// `bytes` の行ごとの積を、行き先の行に足し合わせて `out` に書く。
     fn add_products(&self, bytes: &[u8], rows: &[Row], out: &mut [f32]) {
         out.fill(0.0);
-        let groups = pad(self.inputs) / 4;
+        let groups = self.groups;
         let bytes = bytes.as_chunks::<4>().0;
-        let integers = Integers::best();
-        #[cfg(target_arch = "x86_64")]
-        let tiles = (integers == Integers::Amx).then(simd::amx::Tiles::new);
         for (p, panel) in self.panels.chunks_exact(groups).enumerate() {
             let columns = p * WIDE..self.outputs.min((p + 1) * WIDE);
             let (steps, sums) = (&self.steps[columns.clone()], &self.sums[columns.clone()]);
@@ -227,23 +235,13 @@ impl Rounded {
                     }
                 }
             };
-            #[cfg(target_arch = "x86_64")]
-            if let Some(tiles) = &tiles {
-                let mut products = [[0; WIDE]; 2 * simd::amx::ROWS];
-                for (rows, bytes) in rows.chunks(products.len()).zip(bytes.chunks(products.len() * groups)) {
-                    tiles.dot(bytes, panel, &mut products);
-                    store(&products, rows);
-                }
-                continue;
-            }
-            let vnni = integers == Integers::Vnni;
             let (tiles, rest) = rows.as_chunks::<ROWS>();
             for (t, rows) in tiles.iter().enumerate() {
-                store(&simd::dot::<ROWS>(&bytes[t * ROWS * groups..], panel, vnni), rows);
+                store(&simd::dot::<ROWS>(&bytes[t * ROWS * groups..], panel), rows);
             }
             for (r, row) in rest.iter().enumerate() {
                 let bytes = &bytes[(tiles.len() * ROWS + r) * groups..];
-                store(&simd::dot::<1>(bytes, panel, vnni), std::slice::from_ref(row));
+                store(&simd::dot::<1>(bytes, panel), std::slice::from_ref(row));
             }
         }
     }
@@ -277,14 +275,14 @@ fn round_shares(scores: &[f32], scale: f32, whole: &mut [u32], high: &mut [u8], 
     1.0 / total as f32
 }
 
-/// 1 行のバイト数。AMX は 64 バイトずつ、ほかは 4 バイトずつ読む。
-fn pad(inputs: usize) -> usize {
-    inputs.next_multiple_of(if Integers::best() == Integers::Amx { 64 } else { 4 })
-}
-
-/// 0 の行も含めた、行の数。AMX は 16 行ずつ読む。
-fn pad_rows(rows: usize) -> usize {
-    rows.next_multiple_of(if Integers::best() == Integers::Amx { 16 } else { 1 })
+/// 決まった並びの、-1 から 1 の値。
+#[cfg(test)]
+pub fn noise(count: usize, mut seed: u32) -> Vec<f32> {
+    let next = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as f32 / (1 << 23) as f32 - 1.0
+    };
+    std::iter::repeat_with(next).take(count).collect()
 }
 
 #[cfg(test)]
@@ -297,7 +295,8 @@ mod tests {
             let x: Vec<f32> = (0..rows * inputs).map(|i| (i * 7 % 11) as f32 - 5.0).collect();
             let w = |i: usize, o: usize| ((i * 5 + o * 3) % 13) as f32 - 6.0;
             let mut got = vec![f32::NAN; rows * outputs];
-            Packed::new(inputs, outputs, Precision::Exact, w).multiply(&x, &mut got);
+            let fill = |o: usize, column: &mut [f32]| (0..).zip(column).for_each(|(i, v)| *v = w(i, o));
+            Packed::new(inputs, outputs, Precision::Exact, fill).multiply(&x, &mut got);
             for r in 0..rows {
                 for o in 0..outputs {
                     let want: f32 = (0..inputs).map(|i| x[r * inputs + i] * w(i, o)).sum();
@@ -305,15 +304,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// 決まった並びの、-1 から 1 の値。
-    fn noise(count: usize, mut seed: u32) -> Vec<f32> {
-        let next = || {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (seed >> 8) as f32 / (1 << 23) as f32 - 1.0
-        };
-        std::iter::repeat_with(next).take(count).collect()
     }
 
     #[test]
@@ -327,7 +317,9 @@ mod tests {
                 row[0] = 1.0 - row.iter().sum::<f32>();
             }
             let mut scores: Vec<f32> = shares.iter().map(|v| v.ln()).collect();
-            let packed = Packed::new(inputs, outputs, Precision::Rounded, |i, o| w[i * outputs + o]);
+            let packed = Packed::new(inputs, outputs, Precision::Rounded, |o, column| {
+                (0..).zip(column).for_each(|(i, v)| *v = w[i * outputs + o]);
+            });
             let (mut multiplied, mut mixed) =
                 (vec![f32::NAN; rows * outputs], vec![f32::NAN; rows * outputs]);
             packed.multiply(&x, &mut multiplied);

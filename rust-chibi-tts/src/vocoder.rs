@@ -2,6 +2,8 @@
 
 use std::f64::consts::PI;
 
+#[cfg(target_arch = "x86_64")]
+use crate::avx512::Avx512;
 use crate::fft::{Fft, LANES};
 use crate::math::{exp, sin_cos};
 use crate::model::Config;
@@ -10,10 +12,10 @@ use crate::nn::Linear;
 const TWO_PI: f32 = std::f32::consts::TAU;
 
 /// フィルターの細かさ。`fft` 個の値ごとに `hop` ずつずらしてかける。
-struct Filter {
-    fft: Fft,
-    hop: usize,
-    window: Vec<f32>,
+pub struct Filter {
+    pub fft: Fft,
+    pub hop: usize,
+    pub window: Vec<f32>,
 }
 
 impl Filter {
@@ -36,11 +38,36 @@ impl Filter {
         let size = self.fft.size();
         let (half, hop) = (size / 2, self.hop);
         // 前後に窓の半分ずつの余白を置く。区間はまとめて変換するので、余る分も取っておく
-        const BATCH: usize = 2 * LANES;
-        let length = frames.next_multiple_of(BATCH) * hop + size;
-        let mut padded = vec![0f32; length];
+        let mut padded = vec![0f32; frames.next_multiple_of(32) * hop + size];
         padded[half..half + source.len()].copy_from_slice(source);
-        let mut sum = vec![0f32; length];
+        #[cfg(target_arch = "x86_64")]
+        let sum = Avx512::find().and_then(|cpu| cpu.overlap(self, &padded, frames, &cepstrum, &phase));
+        #[cfg(not(target_arch = "x86_64"))]
+        let sum = None;
+        let sum = sum.unwrap_or_else(|| self.overlap(&padded, frames, cepstrum, phase));
+        // 窓を 2 回かけた分を割り戻す
+        let mut weight = vec![0f32; frames * hop + size];
+        for f in 0..frames {
+            for (total, w) in weight[f * hop..].iter_mut().zip(&self.window) {
+                *total += w * w;
+            }
+        }
+        let body = half..half + source.len();
+        sum[body.clone()].iter().zip(&weight[body]).map(|(s, w)| s / w).collect()
+    }
+
+    /// 区間ごとに変換し、窓をかけて重ねる。
+    fn overlap<'p>(
+        &self,
+        padded: &[f32],
+        frames: usize,
+        cepstrum: impl Fn(usize, &mut [f32]),
+        phase: impl Fn(usize) -> &'p [f32],
+    ) -> Vec<f32> {
+        const BATCH: usize = 2 * LANES;
+        let size = self.fft.size();
+        let (half, hop) = (size / 2, self.hop);
+        let mut sum = vec![0f32; padded.len()];
         let zeros = |count: usize| vec![[0f32; LANES]; count];
         let (mut re, mut im) = (zeros(size), zeros(size));
         let (mut gains, mut angles) = (zeros(half + 1), zeros(half + 1));
@@ -120,15 +147,7 @@ impl Filter {
                 }
             }
         }
-        // 窓を 2 回かけた分を割り戻す
-        let mut weight = vec![0f32; frames * hop + size];
-        for f in 0..frames {
-            for (total, w) in weight[f * hop..].iter_mut().zip(&self.window) {
-                *total += w * w;
-            }
-        }
-        let body = half..half + source.len();
-        sum[body.clone()].iter().zip(&weight[body]).map(|(s, w)| s / w).collect()
+        sum
     }
 }
 
@@ -170,6 +189,7 @@ impl Vocoder {
         let frames = f0.len();
         assert!(noise.breath.len() == frames * c.hop);
         let lifter = |i: usize| if i == 0 { 2.0 } else { 1.0 / (1.0 + i as f32 / 4.0) };
+        let lifter: Vec<f32> = (0..=c.cep_causal.max(c.cep_anti).max(c.noise_cep)).map(lifter).collect();
 
         // パルス。フィルターの形は隣のフレームとの中間にし、音量だけを区間ごとに変える
         let steps = c.hop / c.synth_hop;
@@ -189,12 +209,15 @@ impl Vocoder {
             |f, out| {
                 let f = f.min(steps * frames - 1);
                 let (here, next) = (shape(f / steps), shape(((f + 1) / steps).min(frames - 1)));
-                for i in 0..c.cep_causal {
-                    out[i] = 0.5 * (here[i] + next[i]) * lifter(i);
+                let between =
+                    |from: usize| here[from..].iter().zip(&next[from..]).map(|(a, b)| 0.5 * (a + b));
+                let causal = out[..c.cep_causal].iter_mut();
+                for ((o, v), l) in causal.zip(between(0)).zip(&lifter) {
+                    *o = v * l;
                 }
-                for i in 0..c.cep_anti {
-                    let at = c.cep_causal + i;
-                    out[c.synth_fft - 1 - i] = 0.5 * (here[at] + next[at]) * lifter(i + 1);
+                let anti = out[c.synth_fft - c.cep_anti..].iter_mut().rev();
+                for ((o, v), l) in anti.zip(between(c.cep_causal)).zip(&lifter[1..]) {
+                    *o = v * l;
                 }
                 out[0] += here[c.cep_causal + c.cep_anti + f % steps];
             },
@@ -211,8 +234,8 @@ impl Vocoder {
             |f, out| {
                 let f = f.min(steps * frames - 1);
                 let here = shape(f / steps);
-                for i in 0..c.noise_cep {
-                    out[i] = here[i] * lifter(i);
+                for ((o, v), l) in out[..c.noise_cep].iter_mut().zip(here).zip(&lifter) {
+                    *o = v * l;
                 }
                 out[0] += here[c.noise_cep + f % steps];
             },
@@ -310,6 +333,14 @@ pub fn fade_edges(wave: &mut [f32], lead: usize, trail: usize) {
 
 /// 標準正規乱数。chibi-runtime と同じ作り方なので、同じ `seed` なら同じ雑音になる(PyTorch とは違う)。
 fn gaussian(count: usize, seed: u32) -> Vec<f32> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(cpu) = Avx512::find() {
+        return cpu.gaussian(count, seed);
+    }
+    plain_gaussian(count, seed)
+}
+
+fn plain_gaussian(count: usize, seed: u32) -> Vec<f32> {
     // 0 以上 1 未満の k 番目の乱数(mulberry32)
     let uniform = |k: u32| {
         let state = seed.wrapping_add(0x9E37_79B9).wrapping_add(0x6D2B_79F5u32.wrapping_mul(k + 1));
@@ -355,6 +386,34 @@ mod tests {
         }
         let power = wave[5000..10_000].iter().map(|v| v * v).sum::<f32>() / 5000.0;
         assert!((power - 1.0).abs() < 0.01, "{power}");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx512_matches_to_the_last_bit() {
+        let Some(cpu) = Avx512::find() else { return };
+        // 対数の計算は、標準の f32::ln が別の式になる OS では最後の桁が変わりうる
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        assert_eq!(cpu.gaussian(100_001, 7), plain_gaussian(100_001, 7));
+
+        // FFT の段の数が奇数のときと偶数のとき
+        for size in [64, 128] {
+            let filter = Filter::new(size, size / 4);
+            let frames = 37;
+            let mut padded = plain_gaussian(frames * filter.hop, 1);
+            // 使うときと同じく、最後の区間より後ろは無音
+            padded.resize(64 * filter.hop + size, 0.0);
+            let shapes = plain_gaussian(frames * size, 2);
+            let phases = plain_gaussian(frames * size, 3);
+            let cepstrum = |f: usize, out: &mut [f32]| out.copy_from_slice(&shapes[f * size..][..size]);
+            for swaying in [false, true] {
+                let bins = if swaying { size / 2 + 1 } else { 0 };
+                let phase = |f: usize| &phases[f * size..][..bins];
+                let want = filter.overlap(&padded, frames, cepstrum, phase);
+                let got = cpu.overlap(&filter, &padded, frames, &cepstrum, &phase);
+                assert_eq!(got.unwrap(), want);
+            }
+        }
     }
 
     #[test]

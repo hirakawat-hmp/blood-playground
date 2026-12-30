@@ -1,5 +1,6 @@
 //! GGUF ファイルの読み込み。chibi-tts が使う型だけに対応する。
 
+use crate::simd::wide;
 use std::collections::HashMap;
 
 use crate::Error;
@@ -196,25 +197,38 @@ impl<'a> Gguf<'a> {
         let end = info.offset.checked_add(count / values * bytes);
         let raw = end.and_then(|end| self.data.get(info.offset..end));
         let raw = raw.ok_or_else(|| bad(format!("{name} の途中でファイルが切れています")))?;
+        if info.kind == Q4_1 {
+            return Ok(wide(|| nibbles(raw, count)));
+        }
         let mut out = Vec::with_capacity(count);
         for block in raw.chunks_exact(bytes) {
             match info.kind {
                 F32 => out.push(f32::from_le_bytes([block[0], block[1], block[2], block[3]])),
                 F16 => out.push(half(block, 0)),
-                Q8_0 => {
+                _ => {
                     let scale = half(block, 0);
                     out.extend(block[2..].iter().map(|q| f32::from(q.cast_signed()) * scale));
-                }
-                // 前半 16 個が下位 4 ビット、後半 16 個が上位 4 ビット
-                _ => {
-                    let (scale, low) = (half(block, 0), half(block, 2));
-                    out.extend(block[4..].iter().map(|q| f32::from(q & 15) * scale + low));
-                    out.extend(block[4..].iter().map(|q| f32::from(q >> 4) * scale + low));
                 }
             }
         }
         Ok(out)
     }
+}
+
+/// 4 ビットの値を小数にする。かたまりごとに、前半 16 個が下位 4 ビット、後半 16 個が上位 4 ビットに入っている。
+#[inline(always)]
+fn nibbles(raw: &[u8], count: usize) -> Vec<f32> {
+    let mut out = vec![0f32; count];
+    let blocks = raw.as_chunks::<{ 4 + BLOCK / 2 }>().0;
+    for (block, out) in blocks.iter().zip(out.as_chunks_mut::<BLOCK>().0) {
+        let (scale, low) = (half(block, 0), half(block, 2));
+        let (front, back) = out.split_at_mut(BLOCK / 2);
+        for ((front, back), q) in front.iter_mut().zip(back).zip(&block[4..]) {
+            *front = f32::from(q & 15) * scale + low;
+            *back = f32::from(q >> 4) * scale + low;
+        }
+    }
+    out
 }
 
 /// `bytes[at..]` の 16 ビット小数。

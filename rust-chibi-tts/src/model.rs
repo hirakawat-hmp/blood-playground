@@ -2,7 +2,7 @@
 
 use crate::load::Loader;
 use crate::matrix::Precision;
-use crate::nn::{Block, Conv, Depthwise, LayerNorm, Linear, Stack, add, gelu_all};
+use crate::nn::{Block, Conv, Depthwise, LayerNorm, Linear, Stack, Turns, add, gelu_all};
 use crate::text::{BOS, EOS, SYMBOLS, VOWELS, id, is_phone};
 use crate::vocoder::{Noise, Vocoder, fade_edges};
 use crate::{Error, gguf::Gguf};
@@ -167,6 +167,7 @@ pub struct Model {
     prosody_projection: Linear,
     acoustic: Stack,
     vocoder: Vocoder,
+    turns: Turns,
 }
 
 /// 1 回で読む分の読み。[`Utterance::new`](crate::Utterance::new) が作る。
@@ -278,6 +279,7 @@ impl Model {
             prosody_projection: load.linear("prosody_projection", 3, width)?,
             acoustic: load.stack("acoustic_stack", "acoustic_layers", &c)?,
             vocoder: Vocoder::new(&c, harmonic, noise),
+            turns: Turns::new(c.max_frames.max(c.max_tokens), c.channels / c.heads),
             config: c,
         })
     }
@@ -348,7 +350,8 @@ impl Model {
 
         let owners: Vec<usize> =
             durations.iter().enumerate().flat_map(|(t, count)| std::iter::repeat_n(t, *count)).collect();
-        let melody = self.prosody.apply(self.expand(&hidden, &durations, &owners, voice), frames, c.heads);
+        let melody =
+            self.prosody.apply(self.expand(&hidden, &durations, &owners, voice), frames, &self.turns);
         let mut prosody = self.prosody_head.apply(&melody, frames);
         for (p, owner) in prosody.as_chunks_mut::<3>().0.iter_mut().zip(&owners) {
             if VOWELS.contains(&SYMBOLS[ids[*owner]]) {
@@ -365,7 +368,7 @@ impl Model {
             .collect();
         let mut x = self.prosody_projection.apply(&condition, frames);
         add(&mut x, &melody);
-        let acoustic = self.acoustic.apply(x, frames, c.heads);
+        let acoustic = self.acoustic.apply(x, frames, &self.turns);
 
         let hz =
             |p: &[f32; 3]| (c.pitch_reference * (p[0] + options.pitch_shift).exp()).clamp(c.f0_min, c.f0_max);
@@ -388,7 +391,7 @@ impl Model {
             add(&mut x[start..], &self.pitches[pitch * width..][..width]);
             add(&mut x[start..], &self.voices[voice * width..][..width]);
         }
-        self.encoder.apply(x, utterance.ids.len(), self.config.heads)
+        self.encoder.apply(x, utterance.ids.len(), &self.turns)
     }
 
     /// 記号の特徴をフレーム数だけ繰り返し、記号の中での位置を足す。`owners` は各フレームの記号。

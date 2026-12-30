@@ -24,7 +24,9 @@ impl Loader<'_> {
         let weight = self.table(name, outputs, inputs)?;
         let bias = self.file.tensor(&format!("{name}.bias"), &[outputs])?;
         Ok(Linear {
-            weight: Packed::new(inputs, outputs, self.kind(inputs, outputs), |i, o| weight[o * inputs + i]),
+            weight: Packed::new(inputs, outputs, self.kind(inputs, outputs), |o, column| {
+                column.copy_from_slice(&weight[o * inputs..][..inputs]);
+            }),
             bias,
         })
     }
@@ -39,8 +41,8 @@ impl Loader<'_> {
         let weight = self.file.tensor(&weight, &[3 * width, width])?;
         let bias = self.file.tensor(&bias, &[3 * width])?;
         let part = |outputs: std::ops::Range<usize>| Linear {
-            weight: Packed::new(width, outputs.len(), self.kind(width, outputs.len()), |i, o| {
-                weight[(outputs.start + o) * width + i]
+            weight: Packed::new(width, outputs.len(), self.kind(width, outputs.len()), |o, column| {
+                column.copy_from_slice(&weight[(outputs.start + o) * width..][..width]);
             }),
             bias: bias[outputs].to_vec(),
         };
