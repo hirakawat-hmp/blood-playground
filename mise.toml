@@ -4,16 +4,18 @@ min_version = "2026.12.17"
 [tools]
 # Blood は 1.0 まで互換性がないので、latest にせず版を固定する
 blood = "0.0.27"
+rust = { version = "1.101.0", components = "clippy,rustfmt" }
+cargo-nextest = "0.9.154"
 
-# 引数にディレクトリを渡すと、その配下のパッケージだけを対象にする。1 つ失敗しても残りを続ける
+# Blood は package.blood、Rust は Cargo.toml を目印に探す。引数にディレクトリを渡すと、その配下だけを対象にする。1 つ失敗しても残りを続ける
 [tasks.test]
-description = "check、test、build を動かす(引数なしなら全プロトタイプ)"
+description = "プロトタイプを確かめる(引数なしなら全部)"
 run = '''
 #!/usr/bin/env bash
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 
-verify() {
+verify_blood() {
   mise exec -- blood check || return 1
 
   # テストが 1 つもないと blood test は失敗扱いになるので、それだけは通す
@@ -27,13 +29,40 @@ verify() {
   fi
 }
 
+verify_rust() {
+  mise exec -- cargo fmt --all --check &&
+    mise exec -- cargo clippy --workspace --all-targets --locked -- -D warnings &&
+    mise exec -- cargo nextest run --workspace --locked --no-tests=pass
+}
+
+list() {
+  git -c core.quotepath=off ls-files -- "${@:2}" | grep -E "(^|/)$1\$"
+}
+
+# ワークスペースのメンバーは、ルートでまとめて 1 回だけ確かめる。
+# ルートが分からない(Cargo.toml が壊れているなど)ときは、その場所で動かして失敗させる
+rust_roots() {
+  list 'Cargo\.toml' "$@" | while IFS= read -r manifest; do
+    dir=$(dirname "$manifest")
+    root=$(cd "$dir" && mise exec -- cargo locate-project --workspace --message-format plain </dev/null) ||
+      root=$(pwd -P)/$manifest
+    dirname "${root#"$(pwd -P)"/}"
+  done | sort -u
+}
+
+run() {
+  echo "== $2 ($1)"
+  (cd "$2" && "verify_$1" </dev/null) || failed="$failed $2"
+}
+
 set -o pipefail
 failed=
 while IFS= read -r package; do
-  dir=$(dirname "$package")
-  echo "== $dir"
-  (cd "$dir" && verify) || failed="$failed $dir"
-done < <(git -c core.quotepath=off ls-files -- "$@" | grep -E '(^|/)package\.blood$')
+  run blood "$(dirname "$package")"
+done < <(list 'package\.blood' "$@")
+while IFS= read -r dir; do
+  run rust "$dir"
+done < <(rust_roots "$@")
 if [ -n "$failed" ]; then
   echo "失敗:$failed" >&2
   exit 1
@@ -53,14 +82,14 @@ if ! git rev-parse --quiet --verify "$base^{commit}" >/dev/null; then
 fi
 
 files=$(git -c core.quotepath=off diff --name-only --no-renames --merge-base "$base")
-if grep -qxE 'mise\.toml|\.github/workflows/ci\.yml' <<<"$files"; then
+if grep -qxE 'mise\.toml|rustfmt\.toml|\.github/workflows/ci\.yml' <<<"$files"; then
   echo "共通の設定が変わったので、全プロトタイプを対象にします"
   exec mise run test
 fi
 
 dirs=()
 while IFS= read -r dir; do
-  if [ -n "$(git ls-files -- "$dir/package.blood" "$dir/*/package.blood")" ]; then
+  if [ -n "$(git ls-files -- "$dir" | grep -E '/(package\.blood|Cargo\.toml)$')" ]; then
     dirs+=("$dir")
   fi
 done < <(sed -n 's|/.*||p' <<<"$files" | sort -u)

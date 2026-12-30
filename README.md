@@ -1,17 +1,19 @@
 # blood-playground
 
-[Blood](https://github.com/anomalyco/blood) で書いたプロトタイプ置き場。1 ディレクトリ = 1 プロトタイプ(独立した Blood パッケージ)。
+[Blood](https://github.com/anomalyco/blood) と [Rust](https://www.rust-lang.org/) で書いたプロトタイプ置き場。1 ディレクトリ = 1 プロトタイプ(独立したパッケージ)。同じものを両方の言語で作るときは、`blood-chibi-tts` と `rust-chibi-tts` のように言語名を頭に付ける。
 
 ```
 .
-├── mise.toml          # 全体の基準になる Blood の版
-├── prototype-a/
+├── mise.toml          # 全体の基準になる Blood と Rust の版、確認用のタスク
+├── rustfmt.toml       # Rust 共通の書式
+├── prototype-a/       # Blood
 │   ├── package.blood
 │   └── main.blood
-└── prototype-b/
+└── prototype-b/       # Rust
     ├── mise.toml      # 別の版やツールが要るときだけ置く
-    ├── package.blood
-    └── main.blood
+    ├── Cargo.toml
+    ├── Cargo.lock
+    └── src/main.rs
 ```
 
 ## 準備
@@ -23,11 +25,16 @@
 mise trust
 mise install
 blood --version
+cargo --version
 ```
 
-`blood` が見つからないときは、[mise をシェルで有効にする](https://mise.jdx.dev/getting-started.html)か、`mise exec -- blood ...` で動かす。
+Rust は mise が rustup を通して入れる。rustup がなければ、それも入る。
+
+`blood` や `cargo` が見つからないときは、[mise をシェルで有効にする](https://mise.jdx.dev/getting-started.html)か、`mise exec -- blood ...` のように動かす。
 
 ## プロトタイプを追加する
+
+### Blood
 
 リポジトリのルートで:
 
@@ -39,6 +46,23 @@ blood run
 ```
 
 `package.blood`、`main.blood`、`.gitignore` などは `blood new` が作る。文法は `blood guide`、標準ライブラリは `blood guide std` で見られる。
+
+### Rust
+
+リポジトリのルートで:
+
+```sh
+cargo new my-app
+cd my-app
+cargo nextest run
+cargo run
+```
+
+- テストは `cargo test` ではなく [cargo-nextest](https://nexte.st/) で動かす。
+- `Cargo.lock` もコミットする。CI は `--locked` で動くので、ないと失敗する。
+- クレートを分けたいときは、そのディレクトリの中でワークスペースにする。リポジトリのルートには `Cargo.toml` を置かない。
+
+### 確かめる
 
 PR を作ると、変更したプロトタイプだけが CI で確かめられる。手元では `mise run test:changed` で同じことができる。進め方は [運用ルール](CONTRIBUTING.md) を参照。
 
@@ -53,7 +77,15 @@ blood = "0.0.26"
 
 Blood は 1.0 まで互換性がないので、ルートの版を上げると既存のプロトタイプが動かなくなることがある。直さずに残すものは、この方法で元の版に固定する。
 
-版は `mise.toml` だけで管理する。`package.blood` に `toolchain` を書くと、mise の版と関係なく Blood が自分で版を切り替える。
+版は `mise.toml` だけで管理する。
+
+- `package.blood` に `toolchain` を書くと、mise の版と関係なく Blood が自分で版を切り替える。
+- `rust-toolchain.toml` を置いても、mise の版が優先されて効かない。WebAssembly などのターゲットを足すときも `mise.toml` に書く。
+
+```toml
+[tools]
+rust = { version = "1.101.0", components = "clippy,rustfmt", targets = "wasm32-unknown-unknown" }
+```
 
 ## Blood の更新
 
@@ -64,3 +96,7 @@ Blood は 1.0 まで互換性がないので、ルートの版を上げると既
 - 自前の `mise.toml` で Blood の版を固定したディレクトリは、更新されない。
 
 動かすには、GitHub の Settings > Actions > General で「Allow GitHub Actions to create and approve pull requests」を有効にする。すぐ確認したいときは、Actions の画面から手動で実行する。
+
+## Rust の更新
+
+Rust と cargo-nextest は自動では更新しない。上げるときは、ルートの `mise.toml` の版を書き換えて PR を作る。全プロトタイプが CI の対象になる。

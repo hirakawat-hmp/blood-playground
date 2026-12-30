@@ -1,4 +1,4 @@
-# 変更があったプロトタイプだけを check、test、build する。
+# 変更があったプロトタイプ(Blood と Rust)だけを確かめる。
 # 対象の選び方は mise.toml の test:changed にある。
 name: ci
 

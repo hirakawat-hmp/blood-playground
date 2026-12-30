@@ -9,22 +9,29 @@
 
 ## CI
 
-[ci](.github/workflows/ci.yml) が、PR を更新したときと `main` に入ったときに動く。対象のパッケージごとに `blood check`、`blood test`、`blood build` を順に実行する。
+[ci](.github/workflows/ci.yml) が、PR を更新したときと `main` に入ったときに動く。対象のプロトタイプごとに、次を順に実行する。
+
+| 言語 | 実行するもの |
+| --- | --- |
+| Blood | `blood check`、`blood test`、`blood build` |
+| Rust | `cargo fmt --check`、`cargo clippy`(警告も失敗にする)、`cargo nextest run` |
 
 | 変更した場所 | 対象 |
 | --- | --- |
-| プロトタイプのディレクトリ | そのディレクトリの全パッケージ |
-| ルートの `mise.toml`、`ci.yml` | 全プロトタイプ |
+| プロトタイプのディレクトリ | そのディレクトリの全パッケージ(Rust はワークスペース単位) |
+| ルートの `mise.toml`、`rustfmt.toml`、`ci.yml` | 全プロトタイプ |
 | README などそれ以外 | なし(`ci` は成功になる) |
 
 - PR では、最後のコミットだけでなく PR 全体の変更を見る。途中のコミットで壊したものを見逃さないため。
-- テストがないプロトタイプは、`check` と `build` だけになる。`entry` がないライブラリは `build` を省く。
+- テストがなくても失敗にはしない。
+- Blood で `entry` がないライブラリは `build` を省く。
+- Rust のドキュメント内のテスト(doctest)は、nextest が対応していないので動かない。確かめたいことは `#[test]` に書く。
 
 ## ほかのプロトタイプを使う
 
-リリース済みの版(タグ)を指定すれば、ほかのプロトタイプに依存してよい。隣のディレクトリを直接参照(`.Path`)はしない。依存先だけを変えたときに、依存元が CI の対象にならないため。
+リリース済みの版(タグ)を指定すれば、ほかのプロトタイプに依存してよい。隣のディレクトリを直接参照(Blood の `.Path`、Rust の `path`)はしない。依存先だけを変えたときに、依存元が CI の対象にならないため。
 
-1. 使われる側は、`package.blood` の `version` を上げて `main` にマージし、そのコミットに `<ディレクトリ名>-v<version>` のタグを付ける。
+1. 使われる側は、`package.blood` か `Cargo.toml` の `version` を上げて `main` にマージし、そのコミットに `<ディレクトリ名>-v<version>` のタグを付ける。
 
    ```sh
    git switch main && git pull
@@ -32,15 +39,18 @@
    git push origin greeter-v0.1.0
    ```
 
-2. 使う側は、自分のディレクトリでタグを指定して追加する。`package.lock` もコミットする。
+2. 使う側は、自分のディレクトリでタグを指定して追加する。`package.lock` や `Cargo.lock` もコミットする。
 
    ```sh
+   # Blood
    blood pkg add github:hirakawat-hmp/blood-playground@greeter-v0.1.0 --path greeter
+   # Rust
+   cargo add greeter --git https://github.com/hirakawat-hmp/blood-playground --tag greeter-v0.1.0
    ```
 
 - 使う側は、指定した版のまま変わらない。新しい版にするときは、新しいタグで依存を書き換える PR を作り、CI で確かめる。
 - 一度付けたタグは動かさない。直すときは版を上げる。
-- 依存先も、使う側の Blood の版でコンパイルされる。Blood の更新で依存先が動かなくなったら、直した版をリリースして取り込む。
+- 依存先も、使う側の Blood や Rust の版でコンパイルされる。版の更新で依存先が動かなくなったら、直した版をリリースして取り込む。
 
 ## Blood の更新 PR
 
