@@ -4,12 +4,12 @@
 
 ## 使い方
 
-モデルは [chibi-tts-bench](../chibi-tts-bench) の `make.sh` で取得する。
+モデルは [bench/chibi-tts](../bench/chibi-tts) の `make.sh` で取得する。
 
 ```sh
-(cd ../chibi-tts-bench && ./make.sh data)
+(cd ../bench/chibi-tts && ./make.sh data)
 BLOOD_CPU=native blood build --release -o chibi
-./chibi speak ../chibi-tts-bench/data/models hello.wav "こんにちは。今日はいい天気ですね。" --voice mio
+./chibi speak ../bench/chibi-tts/data/models hello.wav "こんにちは。今日はいい天気ですね。" --voice mio
 ```
 
 `BLOOD_CPU=native` は、動かすマシンの CPU 専用の命令を使う指定。x86-64 で AVX512 VNNI があると、整数の掛け算が大幅に速くなる。ない CPU では、`--exact` を付けた 32 ビット小数の計算のほうが速い。動作を確かめたのは Linux の x86-64 だけ。
@@ -55,7 +55,7 @@ BLOOD_CPU=native blood build --release -o chibi
 
 ## 速さ
 
-`./chibi bench <モデルのフォルダ> <bench.tsv>` で測る。最後に `tts` か `yomi` を付けると、そのモデルだけを測る。条件は [chibi-tts-bench](../chibi-tts-bench) を参照。
+`./chibi bench <モデルのフォルダ> <bench.tsv>` で測る。最後に `tts` か `yomi` を付けると、そのモデルだけを測る。条件は [bench/chibi-tts](../bench/chibi-tts) を参照。
 
 Intel Xeon 2.10 GHz(AVX512 VNNI あり)、1 スレッド、15 文(音声 55.9 秒)。声と読みを別のプロセスで動かし、全部を交互に 5 周した値の中央値。クラウドの仮想マシンで、同じプログラムでも 4 割ほど揺れる。
 

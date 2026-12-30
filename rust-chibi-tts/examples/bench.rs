@@ -1,6 +1,6 @@
-//! chibi-tts-bench の条件で、声と読みのモデルの速さを測る。
+//! bench/chibi-tts の条件で、声と読みのモデルの速さを測る。
 //!
-//!   cargo run --release --example bench -- <chibi-tts-bench の data フォルダ> [--rounded]
+//!   cargo run --release --example bench -- <bench/chibi-tts の data フォルダ> [--rounded]
 
 use std::fs;
 use std::time::Instant;

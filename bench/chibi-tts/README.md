@@ -1,4 +1,4 @@
-# chibi-tts-bench
+# bench/chibi-tts
 
 [chibi-tts](https://github.com/simulacra-inc/chibi-tts) を書き直した `blood-chibi-tts` と `rust-chibi-tts` を、本家と同じ条件で照合、計測するための道具。
 
@@ -40,9 +40,9 @@
 ```sh
 # chibi-runtime(WebAssembly)。clone し、その README のとおり node tools/build.mjs で tts と yomi をビルドしておく。
 # relaxed は 8 ビットに丸める計算、simd は 32 ビット小数
-python3 peak.py node upstream.mjs ../../chibi-runtime data tts relaxed
+python3 peak.py node upstream.mjs ../../../chibi-runtime data tts relaxed
 
 # PyTorch 版。<重み> は Hugging Face の chibi-tts か chibi-yomi の、model.safetensors と config.json があるフォルダ
-uv sync --locked --project ../../chibi-runtime/reference/tts
-python3 peak.py ../../chibi-runtime/reference/tts/.venv/bin/python upstream.py <重み> data tts
+uv sync --locked --project ../../../chibi-runtime/reference/tts
+python3 peak.py ../../../chibi-runtime/reference/tts/.venv/bin/python upstream.py <重み> data tts
 ```
