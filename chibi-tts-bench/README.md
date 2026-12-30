@@ -35,6 +35,6 @@
 本家は次のように測る。PyTorch 版は `make.sh` の最後に表示される。`upstream.mjs` は、同じ 15 文を読みのモデル(辞書あり)で読む時間も測る。
 
 ```sh
-# chibi-runtime を clone し、その README のとおり node tools/build.mjs tts でビルドしておく
+# chibi-runtime を clone し、その README のとおり node tools/build.mjs で tts と yomi をビルドしておく
 node upstream.mjs ../../chibi-runtime data
 ```
