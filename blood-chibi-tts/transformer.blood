@@ -1,0 +1,271 @@
+namespace blood_chibi_tts
+
+fn Stack.run(s: Stack, move x: Vec<f32>, rows: u64, c: Config) -> Vec<f32> {
+    let table = Rotary.new(rows, c.channels / c.heads)
+    for b in s.blocks {
+        let y = x.clone()
+        b.norm1.apply(mut y)
+        add(mut x, attention(b, y, rows, c, table))
+        let y = x.clone()
+        b.norm2.apply(mut y)
+        let wide = b.expand.apply(depthwise(y, b.depthwise, b.depthwise_bias, rows), rows)
+        gelu_all(mut wide)
+        add(mut x, b.project.apply(wide, rows))
+    }
+    s.norm.apply(mut x)
+    x
+}
+
+fn gelu_all(mut x: [f32]) {
+    for i in 0..x.len() { x[i] = gelu(x[i]) }
+}
+
+/// 行ごとに平均 0、分散 1 にそろえてから、重みを掛けてバイアスを足す
+fn Norm.apply(norm: Norm, mut x: [f32]) {
+    let width = norm.weight.len()
+    for r in 0..x.len() / width {
+        norm_row(norm.weight, norm.bias, mut x[r * width..(r + 1) * width])
+    }
+}
+
+priv fn norm_row(weight: [f32], bias: [f32], mut x: [f32]) {
+    let n = x.len()
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let sum = zero
+    for i in 0..n / 8 { sum = plus(sum, load(x, i * 8)) }
+    let mean = std.simd.f32x8.reduce_add(sum) / n.to_f32()
+    let m = std.simd.f32x8.splat(mean)
+    let square = zero
+    for i in 0..n / 8 {
+        let d = minus(load(x, i * 8), m)
+        square = fused(d, d, square)
+    }
+    let variance = std.simd.f32x8.reduce_add(square) / n.to_f32()
+    let scale = std.simd.f32x8.splat(1.0f32 / std.f32.sqrt(variance + 1.0e-5f32))
+    for i in 0..n / 8 {
+        let v = times(times(minus(load(x, i * 8), m), scale), load(weight, i * 8))
+        store(plus(v, load(bias, i * 8)), mut x, i * 8)
+    }
+}
+
+/// 位置ごとの回転 [rows, width / 2]
+struct Rotary { cos: Vec<f32>, sin: Vec<f32> }
+
+priv fn Rotary.new(rows: u64, width: u64) -> Rotary {
+    let cos = Vec.with_capacity<f32>(rows * width / 2)
+    let sin = Vec.with_capacity<f32>(rows * width / 2)
+    let inverse = [1.0f32 / std.f32.pow(10000.0f32, (2 * i).to_f32() / width.to_f32()) for i in 0..width / 2]
+    for t in 0..rows {
+        for v in inverse {
+            let (s, c) = sin_cos(t.to_f32() * v)
+            cos.push(c)
+            sin.push(s)
+        }
+    }
+    Rotary { cos: move cos, sin: move sin }
+}
+
+/// 何も回さない
+fn Rotary.still(rows: u64, width: u64) -> Rotary {
+    Rotary { cos: Vec.filled<f32>(rows * width / 2, 1.0f32), sin: Vec.filled<f32>(rows * width / 2, 0.0f32) }
+}
+
+priv fn attention(b: Block, x: [f32], rows: u64, c: Config, table: Rotary) -> Vec<f32> {
+    let qkv = b.qkv.apply(x, rows)
+    let stride = 3 * c.channels
+    let mixed = attend(qkv, stride, rows, qkv[c.channels..], stride, rows, c.channels, c.heads, b.qkv.kernel is .Rounded(_), table)
+    b.out.apply(mixed, rows)
+}
+
+/// q [rows, channels] から kv [steps, (k, v) * channels] への注意。q と kv の行は、それぞれの stride おきに並ぶ。
+/// スコアは何行かずつ作って使い切るので、[rows, steps] の表は持たない
+fn attend(q: [f32], q_stride: u64, rows: u64, kv: [f32], kv_stride: u64, steps: u64, channels: u64, heads: u64, rounded: bool, table: Rotary) -> Vec<f32> {
+    let out = Vec.filled<f32>(rows * channels, 0.0f32)
+    let width = channels / heads
+    for h in 0..heads {
+        let at = h * width
+        let head = Head { q: q[at..], q_stride, rows, kv: kv[at..], kv_stride, steps, width, to_v: channels }
+        if rounded { rounded_head(head, table, mut out[at..], channels) } else { exact_head(head, table, mut out[at..], channels) }
+    }
+    out
+}
+
+/// 1 つのヘッドの入力。kv の行の中で、k の to_v 個後ろに v がある
+@derive(Copy)
+priv struct Head { q: view [f32], q_stride: u64, rows: u64, kv: view [f32], kv_stride: u64, steps: u64, width: u64, to_v: u64 }
+
+priv fn exact_head(f: Head, table: Rotary, mut out: [f32], out_stride: u64) {
+    let (rows, steps, width) = (f.rows, f.steps, f.width)
+    let q = Vec.filled<f32>(rows * width, 0.0f32)
+    let key = Vec.filled<f32>(width, 0.0f32)
+    let keys = Panels.empty(width, steps)
+    let values = Panels.empty(steps, width)
+    let scores = Vec.filled<f32>(6 * steps, 0.0f32)
+    for t in 0..rows { table.rotate(f.q[t * f.q_stride..], t, mut q[t * width..(t + 1) * width]) }
+    for t in 0..steps {
+        let row = f.kv[t * f.kv_stride..]
+        table.rotate(row, t, mut key)
+        for i in 0..width {
+            keys.values[(t / 16 * width + i) * 16 + t % 16] = key[i]
+            values.values[(i / 16 * steps + t) * 16 + i % 16] = row[f.to_v + i]
+        }
+    }
+    let r = 0u64
+    while r < rows {
+        let n = std.num.min(6u64, rows - r)
+        keys.multiply(q[r * width..], width, n, mut scores, steps)
+        for k in 0..n { softmax(mut scores[k * steps..(k + 1) * steps], 1.0f32 / std.f32.sqrt(width.to_f32())) }
+        values.multiply(scores, steps, n, mut out[r * out_stride..], out_stride)
+        r = r + n
+    }
+}
+
+/// q · k と、スコア · v を整数で計算する。スコアは 16 ビットに丸め、上位と下位の 8 ビットを別の行として掛ける
+priv fn rounded_head(f: Head, table: Rotary, mut out: [f32], out_stride: u64) {
+    let (rows, steps, width) = (f.rows, f.steps, f.width)
+    let scale = 1.0f32 / std.f32.sqrt(width.to_f32())
+    let q = Vec.filled<f32>(rows * width, 0.0f32)
+    let key = Vec.filled<f32>(width, 0.0f32)
+    let keys = Rounded.empty(width, (steps + 31) / 32 * 32)
+    for t in 0..rows { table.rotate(f.q[t * f.q_stride..], t, mut q[t * width..(t + 1) * width]) }
+    for t in 0..steps {
+        table.rotate(f.kv[t * f.kv_stride..], t, mut key)
+        keys.set(t, key)
+    }
+    // 整数の計算は、入力の数が 4 の倍数でないとできない
+    let padded = (steps + 3) / 4 * 4
+    let values = Rounded.empty(padded, (width + 31) / 32 * 32)
+    let column = Vec.filled<f32>(padded, 0.0f32)
+    for i in 0..width {
+        for t in 0..steps { column[t] = f.kv[t * f.kv_stride + f.to_v + i] }
+        values.set(i, column)
+    }
+    let none = Vec.filled<f32>(keys.outputs, 0.0f32)
+    let scores = Vec.filled<f32>(6 * keys.outputs, 0.0f32)
+    let bytes = Vec.filled<u8>(6 * padded, 0u8)
+    let whole = Vec.filled<u32>(steps, 0u32)
+    let shares = [0.0f32; 3]
+    let sums = [0i32; 192]
+    let r = 0u64
+    while r < rows {
+        let n = std.num.min(6u64, rows - r)
+        keys.multiply(q[r * width..], width, n, none, mut scores, keys.outputs)
+        // 3 行ずつ、上位と下位を合わせて 6 行にする。余った行には、前の値が残っていても使わない
+        for part in 0..(n + 2) / 3 {
+            let count = std.num.min(3u64, n - part * 3)
+            for k in 0..count {
+                let from = (part * 3 + k) * keys.outputs
+                shares[k] = softmax_whole(scores[from..from + steps], scale, mut whole)
+                let at = 2 * k * padded
+                byte_of(whole, 8u32, mut bytes[at..at + steps])
+                byte_of(whole, 0u32, mut bytes[at + padded..at + padded + steps])
+            }
+            for b in 0..values.outputs / 32 {
+                let used = std.num.min(32u64, width - b * 32)
+                values.sums_of(bytes, b, 6, mut sums)
+                for k in 0..count {
+                    let at = (r + part * 3 + k) * out_stride + b * 32
+                    join(sums[k * 64..k * 64 + 64], shares[k], values.scale.view_of()[b * 32..b * 32 + used], mut out[at..at + used])
+                }
+            }
+        }
+        r = r + n
+    }
+}
+
+/// 上位の和 * 256 + 下位の和に、重みの合計が 1 になる倍率を掛ける
+@inline(always)
+priv fn join(sums: [i32], share: f32, scale: [f32], mut out: [f32]) {
+    let n = out.len()
+    let high = sums[0..n]
+    let low = sums[32..32 + n]
+    let scale = scale[0..n]
+    for i in 0..n { out[i] = (high[i].to_f32() * 256.0f32 + low[i].to_f32()) * share * scale[i] }
+}
+
+/// 位置 t の回転を x に掛ける
+priv fn Rotary.rotate(table: Rotary, x: [f32], t: u64, mut out: [f32]) {
+    let half = out.len() / 2
+    let x = x[0..2 * half]
+    let cos = table.cos.view_of()[t * half..(t + 1) * half]
+    let sin = table.sin.view_of()[t * half..(t + 1) * half]
+    for i in 0..half {
+        let (a, b) = (x[2 * i], x[2 * i + 1])
+        out[2 * i] = a * cos[i] - b * sin[i]
+        out[2 * i + 1] = a * sin[i] + b * cos[i]
+    }
+}
+
+priv fn largest(row: [f32]) -> f32 {
+    let n = row.len()
+    if n < 8 {
+        let top = row[0]
+        for v in row { top = std.f32.max(top, v) }
+        return top
+    }
+    let most = load(row, n - 8)
+    for i in 0..n / 8 { most = std.simd.f32x8.max(most, load(row, i * 8)) }
+    std.simd.f32x8.reduce_max(most)
+}
+
+/// exp((row - 最大値) * scale) を 0 から 65535 に丸め、合計の逆数を返す
+priv fn softmax_whole(row: [f32], scale: f32, mut out: [u32]) -> f32 {
+    let top = largest(row)
+    let n = out.len()
+    let row = row[0..n]
+    let sum = 0u32
+    for i in 0..n {
+        let q = (exp((row[i] - top) * scale) * 65535.0f32 + ROUND).to_bits() & 0xffffu32
+        sum = sum.wrapping_add(q)
+        out[i] = q
+    }
+    1.0f32 / sum.to_f32()
+}
+
+priv fn byte_of(x: [u32], shift: u32, mut out: [u8]) {
+    let n = out.len()
+    let x = x[0..n]
+    for i in 0..n { out[i] = (x[i] >> shift).to_u8() }
+}
+
+/// row * scale のソフトマックス
+priv fn softmax(mut row: [f32], scale: f32) {
+    let n = row.len()
+    let top = largest(row)
+    for i in 0..n { row[i] = exp((row[i] - top) * scale) }
+    let sum = std.simd.f32x8.splat(0.0f32)
+    for i in 0..n / 8 { sum = plus(sum, load(row, i * 8)) }
+    let total = std.simd.f32x8.reduce_add(sum)
+    for i in n / 8 * 8..n { total = total + row[i] }
+    let inverse = 1.0f32 / total
+    for i in 0..n { row[i] = row[i] * inverse }
+}
+
+/// チャンネルごとの畳み込み。w は [taps, channels] で、端の外は 0
+priv fn depthwise(x: [f32], w: [f32], bias: [f32], rows: u64) -> Vec<f32> {
+    let channels = bias.len()
+    let taps = w.len() / channels
+    let reach = taps / 2
+    let out = Vec.filled<f32>(rows * channels, 0.0f32)
+    for t in 0..rows {
+        let first = if t < reach { reach - t } else { 0u64 }
+        let last = std.num.min(taps, rows + reach - t)
+        for g in 0..channels / 32 {
+            let at = g * 32
+            let (a, b, c, d) = (load(bias, at), load(bias, at + 8), load(bias, at + 16), load(bias, at + 24))
+            for k in first..last {
+                let from = (t + k - reach) * channels + at
+                let tap = k * channels + at
+                a = fused(load(x, from), load(w, tap), a)
+                b = fused(load(x, from + 8), load(w, tap + 8), b)
+                c = fused(load(x, from + 16), load(w, tap + 16), c)
+                d = fused(load(x, from + 24), load(w, tap + 24), d)
+            }
+            store(a, mut out, t * channels + at)
+            store(b, mut out, t * channels + at + 8)
+            store(c, mut out, t * channels + at + 16)
+            store(d, mut out, t * channels + at + 24)
+        }
+    }
+    out
+}

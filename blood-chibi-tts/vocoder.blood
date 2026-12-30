@@ -1,0 +1,279 @@
+namespace blood_chibi_tts
+
+/// source を、フレームごとに exp(FFT(ケプストラム)) のフィルターに通して重ね合わせる。
+/// フレーム f の中心は f * hop サンプル目。cepstra は [frames, causal + anti] で、
+/// 後ろの anti 個は負の時刻(-1, -2, ...)。phase があれば [frames, size / 2 + 1] の角度を足す。
+///
+/// 実数の 2 フレームを 1 本の FFT の実部と虚部に入れ、それを 8 本まとめて変換するので、1 回で 16 フレーム進む
+fn filtered(source: [f32], f: Fft, hop: u64, frames: u64, cepstra: [f32], causal: u64, anti: u64, phase: [f32]) -> Vec<f32> {
+    let size = f.size
+    let half = size / 2
+    let batch = 2 * LANES
+    let all = (frames + batch - 1) / batch * batch
+    let padded = Vec.filled<f32>(all * hop + size, 0.0f32)
+    let _ = std.slice.copy_from(mut padded[half..half + source.len()], source)
+    let sum = Vec.filled<f32>(all * hop + size, 0.0f32)
+    let re = Vec.filled<f32>(size * LANES, 0.0f32)
+    let im = re.clone()
+    let cr = re.clone()
+    let ci = re.clone()
+    // [k, 2 フレーム, 8 本]
+    let gain = Vec.filled<f32>((half + 1) * batch, 0.0f32)
+    let angle = gain.clone()
+    let first = 0u64
+    while first < frames {
+        for lane in 0..LANES {
+            let a = (first + 2 * lane) * hop
+            gather(padded[a..a + size], f.window, lane, mut re)
+            gather(padded[a + hop..a + hop + size], f.window, lane, mut im)
+        }
+        f.forward(mut re, mut im)
+        std.slice.fill(mut cr, 0.0f32)
+        std.slice.fill(mut ci, 0.0f32)
+        for lane in 0..LANES {
+            place_cepstrum(cepstra, first + 2 * lane, frames, causal, anti, size, lane, mut cr)
+            place_cepstrum(cepstra, first + 2 * lane + 1, frames, causal, anti, size, lane, mut ci)
+        }
+        f.forward(mut cr, mut ci)
+        split_all(f, cr, ci, mut gain, mut angle)
+        if phase.len() > 0 {
+            for j in 0..batch {
+                if first + j < frames {
+                    let row = phase[(first + j) * (half + 1)..(first + j + 1) * (half + 1)]
+                    // 奇数番目のフレームは虚部、つまり後ろの 8 本
+                    let lane = j % 2 * LANES + j / 2
+                    for k in 0..=half { angle[k * batch + lane] = angle[k * batch + lane] + row[k] }
+                }
+            }
+        }
+        to_response(mut gain, mut angle)
+        apply_response(f, gain, angle, mut re, mut im)
+        f.backward(mut re, mut im)
+        for lane in 0..LANES {
+            let a = (first + 2 * lane) * hop
+            overlap(re, f.window, lane, mut sum[a..a + size])
+            overlap(im, f.window, lane, mut sum[a + hop..a + hop + size])
+        }
+        first = first + batch
+    }
+    let weight = Vec.filled<f32>(all * hop + size, 0.0f32)
+    for t in 0..frames {
+        square_overlap(f.window, mut weight[t * hop..t * hop + size])
+    }
+    let out = Vec.filled<f32>(source.len(), 0.0f32)
+    divide(sum[half..half + source.len()], weight[half..half + source.len()], 1.0f32 / size.to_f32(), mut out)
+    out
+}
+
+priv fn gather(x: [f32], window: [f32], lane: u64, mut out: [f32]) {
+    let n = x.len()
+    let window = window[0..n]
+    for i in 0..n { out[i * LANES + lane] = x[i] * window[i] }
+}
+
+priv fn overlap(x: [f32], window: [f32], lane: u64, mut sum: [f32]) {
+    let n = sum.len()
+    let window = window[0..n]
+    for i in 0..n { sum[i] = sum[i] + x[i * LANES + lane] * window[i] }
+}
+
+priv fn square_overlap(window: [f32], mut sum: [f32]) {
+    let n = sum.len()
+    let window = window[0..n]
+    for i in 0..n { sum[i] = sum[i] + window[i] * window[i] }
+}
+
+priv fn divide(a: [f32], b: [f32], scale: f32, mut out: [f32]) {
+    let n = out.len()
+    let a = a[0..n]
+    let b = b[0..n]
+    for i in 0..n { out[i] = a[i] * scale / b[i] }
+}
+
+priv fn place_cepstrum(cepstra: [f32], frame: u64, frames: u64, causal: u64, anti: u64, size: u64, lane: u64, mut out: [f32]) {
+    if frame >= frames { return }
+    let row = cepstra[frame * (causal + anti)..(frame + 1) * (causal + anti)]
+    for i in 0..causal { out[i * LANES + lane] = row[i] }
+    for i in 0..anti { out[(size - 1 - i) * LANES + lane] = row[causal + i] }
+}
+
+/// 2 本の実数列を実部と虚部に入れた変換から、周波数 k での 1 本ずつの値を取り出す
+@inline(always)
+priv fn split(re: [f32], im: [f32], a: u64, b: u64) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let h = std.simd.f32x8.splat(0.5f32)
+    let (ra, ia, rb, ib) = (load(re, a), load(im, a), load(re, b), load(im, b))
+    (times(plus(ra, rb), h), times(minus(ia, ib), h), times(plus(ia, ib), h), times(minus(rb, ra), h))
+}
+
+priv fn split_all(f: Fft, re: [f32], im: [f32], mut gain: [f32], mut angle: [f32]) {
+    for k in 0..=f.size / 2 {
+        let (g0, a0, g1, a1) = split(re, im, f.place[k] * LANES, f.place[(f.size - k) % f.size] * LANES)
+        let at = k * 2 * LANES
+        store(g0, mut gain, at)
+        store(g1, mut gain, at + LANES)
+        store(a0, mut angle, at)
+        store(a1, mut angle, at + LANES)
+    }
+}
+
+/// (対数の大きさ, 角度) を (実部, 虚部) にする
+priv fn to_response(mut gain: [f32], mut angle: [f32]) {
+    let n = gain.len()
+    if angle.len() != n { return }
+    for i in 0..n {
+        let g = exp(std.f32.min(std.f32.max(gain[i], -14.0f32), 6.0f32))
+        let (s, c) = sin_cos(angle[i])
+        gain[i] = g * c
+        angle[i] = g * s
+    }
+}
+
+priv fn apply_response(f: Fft, cos: [f32], sin: [f32], mut re: [f32], mut im: [f32]) {
+    let half = f.size / 2
+    let zero = std.simd.f32x8.splat(0.0f32)
+    for k in 0..=half {
+        let (a, b) = (f.place[k] * LANES, f.place[(f.size - k) % f.size] * LANES)
+        let (xr, xi, yr, yi) = split(re, im, a, b)
+        let at = k * 2 * LANES
+        let (xc, xs, yc, ys) = (load(cos, at), load(sin, at), load(cos, at + LANES), load(sin, at + LANES))
+        // 2 フレームの積 p + iq と r + is
+        let (p, r) = (fused_minus(xr, xc, times(xi, xs)), fused_minus(yr, yc, times(yi, ys)))
+        // 端の 2 つの周波数は、出力が実数になるように実部だけを使う
+        let edge = k == 0 || k == half
+        let q = if edge { zero } else { fused(xr, xs, times(xi, xc)) }
+        let s = if edge { zero } else { fused(yr, ys, times(yi, yc)) }
+        store(plus(p, s), mut re, b)
+        store(minus(r, q), mut im, b)
+        store(minus(p, s), mut re, a)
+        store(plus(q, r), mut im, a)
+    }
+}
+
+const PHASE_STEPS: f32 = 16777216.0f32
+
+/// 帯域を制限したパルス列。周波数はフレームの間を対数でつなぎ、位相は 24 ビットの端数でフレームをまたぐ
+fn pulse_train(f0: [f32], sample_rate: f32, hop: u64, limit: f32) -> Vec<f32> {
+    let frames = f0.len()
+    let out = Vec.filled<f32>(frames * hop, 0.0f32)
+    let frequency = Vec.filled<f32>(hop, 0.0f32)
+    let within = Vec.filled<f32>(hop, 0.0f32)
+    let carried = 0i64
+    for t in 0..frames {
+        let here = std.f32.ln(std.f32.max(f0[t], 1.0f32))
+        let next = std.f32.ln(std.f32.max(f0[std.num.min(t + 1, frames - 1)], 1.0f32))
+        glide(here, next, mut frequency)
+        // PyTorch の cumsum と同じく、倍精度で足してから丸める。単精度だと、ずれがフレームごとに同じ向きにたまる
+        let sum = 0.0f64
+        for j in 0..hop {
+            sum = sum + (frequency[j] / sample_rate).to_f64()
+            within[j] = sum.to_f32()
+        }
+        let start = (carried % 16777216).to_f32() / PHASE_STEPS
+        pulses(frequency, within, start, limit * sample_rate, mut out[t * hop..(t + 1) * hop])
+        let last = within[hop - 1]
+        carried = carried + std.f32.round_ties_even((last - std.f32.floor(last)) * PHASE_STEPS).to_i64()
+    }
+    out
+}
+
+priv fn glide(from: f32, to: f32, mut out: [f32]) {
+    let n = out.len()
+    let step = 1.0f32 / n.to_f32()
+    for j in 0..n {
+        let ramp = j.to_i32().to_f32() * step
+        out[j] = exp(from * (1.0f32 - ramp) + to * ramp)
+    }
+}
+
+/// 0 以上で 2^22 より小さい値の切り捨て
+@inline(always)
+priv fn floor_small(x: f32) -> f32 {
+    let r = (x + ROUND) - ROUND
+    if r > x { r - 1.0f32 } else { r }
+}
+
+priv fn pulses(frequency: [f32], within: [f32], start: f32, top: f32, mut out: [f32]) {
+    let n = out.len()
+    let frequency = frequency[0..n]
+    let within = within[0..n]
+    for j in 0..n {
+        let cycles = within[j] + start
+        let theta = 6.2831855f32 * (cycles - floor_small(cycles))
+        let harmonics = std.f32.max(top / frequency[j], 1.0f32)
+        let whole = floor_small(harmonics)
+        let (half_sin, _) = sin_cos(theta * 0.5f32)
+        let below = 2.0f32 * half_sin
+        let (peak, _) = sin_cos((whole + 0.5f32) * theta)
+        let (_, next) = sin_cos((whole + 1.0f32) * theta)
+        let core = if std.f32.abs(below) < 1.0e-6f32 { whole } else { peak / below - 0.5f32 }
+        out[j] = (core + (harmonics - whole) * next) * std.f32.sqrt(2.0f32 / harmonics)
+    }
+}
+
+/// 両端の記号の無音部分を消し、なめらかに立ち上げ、立ち下げる
+fn fade_edges(mut audio: [f32], lead: u64, trail: u64, hop: u64) {
+    let quarter_lead = (lead * hop).to_f32() / 4.0f32
+    let quarter_trail = (trail * hop).to_f32() / 4.0f32
+    let n = audio.len()
+    let end = n.to_f32()
+    for i in 0..n {
+        // 立ち上がりと立ち下がりは、端の記号の前半分だけ
+        if i > lead * hop / 2 + 1 && i + trail * hop / 2 + 1 < n { continue }
+        let position = i.to_f32()
+        let up = if lead > 0 { (position - quarter_lead) / std.f32.max(quarter_lead, 1.0f32) } else { 1.0f32 }
+        let down = if trail > 0 { (end - quarter_trail - position) / std.f32.max(quarter_trail, 1.0f32) } else { end - position }
+        audio[i] = audio[i] * rise(up) * rise(down)
+    }
+}
+
+priv fn rise(x: f32) -> f32 {
+    0.5f32 - 0.5f32 * std.f32.cos(std.f32.PI * std.f32.min(std.f32.max(x, 0.0f32), 1.0f32))
+}
+
+/// 声のざらつきを出す位相の揺れ [steps, bins]。白色雑音 [steps + 2 * smooth, bins] を時間方向にならし、低い音ほど弱める
+fn phase_field(white: [f32], bins: u64, smooth: u64, depth: f32, start: f32, full: f32, bin_width: f32) -> Vec<f32> {
+    let width = 2 * smooth + 1
+    let kernel = [0.5 - 0.5 * std.f64.cos(std.f64.TAU * n.to_f64() / (width + 2).to_f64()) for n in 1..=width]
+    let square = 0.0f64
+    for k in kernel { square = square + k * k }
+    let steps = white.len() / bins - (width - 1)
+    let ramp = [depth * std.f32.min(std.f32.max((k.to_f32() * bin_width - start) / (full - start), 0.0f32), 1.0f32) for k in 0..bins]
+    let out = Vec.filled<f32>(steps * bins, 0.0f32)
+    for s in 0..steps {
+        for j in 0..width {
+            let weight = (kernel[j] / std.f64.sqrt(square)).to_f32()
+            add_scaled(mut out[s * bins..(s + 1) * bins], white[(s + j) * bins..(s + j + 1) * bins], weight, ramp)
+        }
+    }
+    out
+}
+
+priv fn add_scaled(mut y: [f32], x: [f32], a: f32, ramp: [f32]) {
+    let n = y.len()
+    let x = x[0..n]
+    let ramp = ramp[0..n]
+    for i in 0..n { y[i] = y[i] + x[i] * a * ramp[i] }
+}
+
+test "a flat filter gives the source back" {
+    let f = Fft.new(32)
+    let source = gaussian(400, 9u32)
+    let frames = 400 / 8 + 3
+    let y = filtered(source, f, 8, frames, Vec.filled<f32>(frames * 3, 0.0f32), 2, 1, [])
+    for i in 0..400 { assert std.f32.abs(y[i] - source[i]) < 1.0e-5f32 }
+}
+
+test "a filter of one delay moves the source" {
+    // exp(FFT(c * δ[1])) は、1 サンプルずつ遅れた c^n / n! の和
+    let f = Fft.new(64)
+    let source = Vec.filled<f32>(640, 0.0f32)
+    source[320] = 1.0f32
+    let frames = 640 / 16 + 3
+    let cepstra = Vec.filled<f32>(frames * 2, 0.0f32)
+    for t in 0..frames { cepstra[t * 2 + 1] = 0.5f32 }
+    let y = filtered(source, f, 16, frames, cepstra, 2, 0, [])
+    assert std.f32.abs(y[320] - 1.0f32) < 0.01f32
+    assert std.f32.abs(y[321] - 0.5f32) < 0.01f32
+    assert std.f32.abs(y[322] - 0.125f32) < 0.01f32
+    assert std.f32.abs(y[319]) < 0.01f32
+}

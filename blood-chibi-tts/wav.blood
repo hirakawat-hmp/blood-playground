@@ -1,0 +1,32 @@
+namespace blood_chibi_tts
+
+/// 16 ビット、モノラルの WAV。大きすぎる音声は、全体を小さくする
+pub fn wav(audio: [f32], sample_rate: u64) -> Vec<u8> {
+    let peak = 0.0f32
+    for v in audio { peak = std.f32.max(peak, std.f32.abs(v)) }
+    let scale = if peak > 0.99f32 { 0.99f32 / peak } else { 1.0f32 } * 32767.0f32
+    let size = (2 * audio.len()).to_u32()
+    let out = std.bytes.Bytes.with_capacity(44 + 2 * audio.len())
+    out.push_str("RIFF")
+    out.push_u32_le(36u32 + size)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(1u16)
+    out.push_u32_le(sample_rate.to_u32())
+    out.push_u32_le(2u32 * sample_rate.to_u32())
+    out.push_u16_le(2u16)
+    out.push_u16_le(16u16)
+    out.push_str("data")
+    out.push_u32_le(size)
+    for v in audio { out.push_u16_le(std.f32.round(v * scale).to_i32().to_u16()) }
+    out.into_vec()
+}
+
+test "the header and the samples are written" {
+    let w = wav([0.0f32, 0.5f32, -0.5f32], 24000)
+    assert w.len() == 50
+    assert w[40] == 6u8
+    assert w[46] == 0u8 && w[47] == 0x40u8
+    assert w[48] == 0u8 && w[49] == 0xc0u8
+}

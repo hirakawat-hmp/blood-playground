@@ -1,0 +1,273 @@
+namespace blood_chibi_tts
+
+// 読みのモデル chibi-yomi。文字の Transformer が文を読み、文字ごとの枠にカナを答え(CTC)、
+// 拍の Transformer が、声の下がる位置、句の境目、伸ばす音を答える
+
+priv struct Attention { q: Linear, kv: Linear, out: Linear }
+
+priv struct ReadingLayer {
+    norm1: Norm
+    attention: Attention
+    /// 拍の層だけが持つ、文字への注意
+    cross: Option<(Norm, Attention)>
+    norm2: Norm
+    expand: Linear
+    project: Linear
+}
+
+pub struct Reader {
+    channels: u64
+    heads: u64
+    /// 1 文字に割り当てる、カナの枠の数
+    slots: u64
+    chars: Map<u32, u64>
+    unknown_char: u64
+    char_values: Vec<f32>
+    char_places: Vec<f32>
+    encoder: Vec<ReadingLayer>
+    expand: Linear
+    slot_values: Vec<f32>
+    slot_encoder: Vec<ReadingLayer>
+    norm: Norm
+    out: Linear
+    /// 出力の番号ごとのカナ。0 番は「なし」
+    answers: Vec<str>
+    moras: Map<str, u64>
+    unknown_mora: u64
+    mora_values: Vec<f32>
+    mora_places: Vec<f32>
+    decoder: Vec<ReadingLayer>
+    accent_norm: Norm
+    falls: Linear
+    boundary: Linear
+    long: Linear
+    unicode: Unicode
+    kana: Kana
+    words: Words
+}
+
+/// 1 文の読み
+pub struct Reading {
+    /// 読みのモデルに渡した文。英単語と単位はカナになっている
+    prepared: str
+    kana: str
+    /// カナに印を付けたもの。' は下がる位置、/ は句の境目、_ は間
+    tokens: str
+    /// 拍ごとに、前の母音を伸ばした音かどうか
+    long: Vec<bool>
+    /// 声のモデルの読み。読める音がなければ空
+    written: str
+}
+
+/// 文がモデルの受け取れる長さを超えている。短く分ければ読める
+@derive(Show)
+pub struct TooLong {}
+
+priv fn File.attention(f: File, name: str, n: u64, p: Precision) -> Attention fails { BadModel } {
+    let w = f.tensor("$name.in_proj_weight", 3 * n * n)?
+    let b = f.tensor("$name.in_proj_bias", 3 * n)?
+    Attention {
+        q: Linear.new(w[0..n * n], b.slice(0, n), n, p),
+        kv: Linear.new(w[n * n..3 * n * n], b.slice(n, 3 * n), n, p),
+        out: f.linear("$name.out_proj", n, n, p)?,
+    }
+}
+
+priv fn File.reading_layers(f: File, name: str, count: str, width: str, decoder: bool, p: Precision) -> Vec<ReadingLayer> fails { BadModel } {
+    let n = f.int("chibi-yomi.d")?
+    let wide = f.int("chibi-yomi.$width")?
+    let out: Vec<ReadingLayer> = []
+    for k in 0..f.int("chibi-yomi.$count")? {
+        let at = "$name.layers.$k"
+        let cross: Option<(Norm, Attention)> = .None
+        if decoder { cross = .Some((f.norm("$at.norm2", n)?, f.attention("$at.multihead_attn", n, p)?)) }
+        out.push(ReadingLayer {
+            norm1: f.norm("$at.norm1", n)?,
+            attention: f.attention("$at.self_attn", n, p)?,
+            cross: move cross,
+            norm2: f.norm(if decoder { "$at.norm3" } else { "$at.norm2" }, n)?,
+            expand: f.linear("$at.linear1", n, wide, p)?,
+            project: f.linear("$at.linear2", wide, n, p)?,
+        })
+    }
+    out
+}
+
+priv fn position(list: [str], name: str) -> u64 fails { BadModel } {
+    for i in 0..list.len() {
+        if list[i] == name { return i }
+    }
+    fail BadModel { why: "読みのモデルの表に $name がありません" }
+}
+
+pub fn Reader.open(path: str, p: Precision) -> Reader needs { std.sys.Fs } fails { std.sys.IoError, BadModel } {
+    let f = File.open(path)?
+    if f.text("general.architecture")? != "chibi-yomi" || f.int("chibi.layout")? != 2 {
+        fail BadModel { why: "$path は chibi-yomi の layout 2 ではありません" }
+    }
+    let boundaries = f.texts("chibi-yomi.boundaries")?
+    if f.text("chibi-yomi.activation")? != "relu" || f.text("chibi-yomi.layout")? != "ja-l1-1" || std.text.join(boundaries, "|") != "|/|_" {
+        fail BadModel { why: "$path は、知らない読みの形式を使っています" }
+    }
+    let n = f.int("chibi-yomi.d")?
+    let narrow = f.int("chibi-yomi.emb")?
+    let heads = f.int("chibi-yomi.heads")?
+    let slots = f.int("chibi-yomi.k")?
+    if n % 32 != 0 || heads == 0 || n / heads % 16 != 0 || slots == 0 { fail BadModel { why: "$path の大きさには対応していません" } }
+    let chars = f.texts("chibi-yomi.chars")?
+    let char_ids = Map.new<u32, u64>()
+    for i in 0..chars.len() {
+        let c = scalars(chars[i])
+        if c.len() == 1 { char_ids.insert(c[0], i) }
+    }
+    let moras = f.texts("chibi-yomi.moras")?
+    let mora_ids = Map.new<str, u64>()
+    for i in 0..moras.len() { mora_ids.insert(moras[i].clone(), i) }
+    let answers = f.texts("chibi-yomi.tokens")?
+    // 文字の値は細い形で入っているので、先に広げておく
+    let widen = Linear.exact(f.tensor("embed.1.weight", n * narrow)?, Vec.filled<f32>(n, 0.0f32), narrow)
+    Reader {
+        channels: n, heads, slots,
+        unknown_char: position(chars, "<unk>")?,
+        char_values: widen.apply(f.tensor("embed.0.weight", chars.len() * narrow)?, chars.len()),
+        char_places: f.tensor("pos.weight", f.int("chibi-yomi.max_chars")? * n)?,
+        encoder: f.reading_layers("encoder", "layers", "ff", false, p)?,
+        expand: f.linear("expand", n, slots * n, p)?,
+        slot_values: f.tensor("slot.weight", slots * n)?,
+        slot_encoder: f.reading_layers("slot_encoder", "slot_layers", "ff", false, p)?,
+        norm: f.norm("norm", n)?,
+        out: f.linear("out", n, answers.len(), .Exact)?,
+        unknown_mora: position(moras, "<unk>")?,
+        mora_values: f.tensor("accent.embed.weight", moras.len() * n)?,
+        mora_places: f.tensor("accent.pos.weight", f.int("chibi-yomi.accent_max_moras")? * n)?,
+        decoder: f.reading_layers("accent.decoder", "accent_layers", "accent_ff", true, p)?,
+        accent_norm: f.norm("accent.norm", n)?,
+        falls: f.linear("accent.fall", n, 2, .Exact)?,
+        boundary: f.linear("accent.boundary", n, boundaries.len(), .Exact)?,
+        long: f.linear("accent.long", n, 2, .Exact)?,
+        chars: move char_ids, moras: move mora_ids, answers: move answers,
+        unicode: Unicode.new(), kana: Kana.new(), words: Words.new(),
+    }
+}
+
+/// 辞書のファイルの中身を足す
+pub fn Reader.add_dictionary(mut r: Reader, tsv: str) fails { BadInput } {
+    let plain = r.unicode.nfkc(tsv)
+    r.words.add_dictionary(r.kana, plain)?
+}
+
+/// 単語の読みを登録する。読みはカタカナで、' を下がる位置に入れる。フカ'ツ なら ツ で下がり、'サクラ は下がらない。
+/// ' がなければ、アクセントはモデルが決める
+pub fn Reader.add_word(mut r: Reader, word: str, reading: str) fails { BadInput } {
+    let (word, reading) = (r.unicode.nfkc(word), r.unicode.nfkc(reading))
+    r.words.add(r.kana, word, reading)?
+}
+
+/// 1 つの文章だけで使う単語。Reader.read の given に渡す
+pub fn Reader.add_given(r: Reader, mut given: Words, word: str, reading: str) fails { BadInput } {
+    given.add(r.kana, r.unicode.nfkc(word), r.unicode.nfkc(reading))?
+}
+
+/// カナと印で書いた読みを、声のモデルの読みにする。sentence の最後の記号で文末の種類が決まる
+pub fn Reader.from_kana(r: Reader, reading: str, sentence: str) -> str fails { BadInput } {
+    let (moras, accents) = r.kana.marked(reading)
+    let .Some(written) = r.kana.written(moras, accents, ending(r.unicode, r.unicode.nfkc(sentence))) else {
+        fail BadInput { why: "読みに、カナと印 ' / _ : でないものがあります: $reading" }
+    }
+    written
+}
+
+/// 1 文を読む。given の単語は、辞書より優先する
+pub fn Reader.read(r: Reader, sentence: str, given: Words) -> Reading fails { BadInput, TooLong } {
+    let text = r.unicode.nfkc(sentence)
+    let (prepared, spans) = r.words.find(r.kana, text, given)?
+    let ids = [r.chars.lookup(c) ?? r.unknown_char for c in scalars(prepared)]
+    let count = ids.len()
+    if count * r.channels > r.char_places.len() { fail TooLong {} }
+    let nothing = Reading { prepared: prepared.clone(), kana: "", tokens: "", long: [], written: "" }
+    if count == 0 { return nothing }
+    let x = embed_all(ids, r.char_values, r.char_places, r.channels)
+    r.run(r.encoder, mut x, count, [])
+    let (kana, places) = take_kana(r.answer(x, count), spans)
+    let moras = r.kana.moras(kana)
+    if moras.len() * r.channels > r.mora_places.len() { fail TooLong {} }
+    if moras.len() == 0 { return nothing }
+    let z = embed_all([r.moras.lookup(m) ?? r.unknown_mora for m in moras], r.mora_values, r.mora_places, r.channels)
+    r.run(r.decoder, mut z, moras.len(), x)
+    r.accent_norm.apply(mut z)
+    let falls = best(r.falls, z)
+    let boundary = best(r.boundary, z)
+    let long = best(r.long, z)
+    let accents = [Accent { falls: falls[j] == 1, long: long[j] == 1, boundary: boundary[j] } for j in 0..moras.len()]
+    take_accents(mut accents, moras, places, spans)
+    let written = r.kana.written(moras, accents, ending(r.unicode, prepared)) ?? ""
+    Reading { prepared, tokens: tokens(moras, accents), kana, long: [a.long for a in accents], written }
+}
+
+/// 番号ごとの値に、位置の値を足したもの
+priv fn embed_all(ids: [u64], values: [f32], places: [f32], n: u64) -> Vec<f32> {
+    let x = places[0..ids.len() * n].to_vec()
+    for t in 0..ids.len() { add(mut x[t * n..(t + 1) * n], values[ids[t] * n..(ids[t] + 1) * n]) }
+    x
+}
+
+/// 行ごとに、一番大きい出力の番号
+priv fn best(l: Linear, x: [f32]) -> Vec<u64> {
+    let n = l.outputs
+    let y = l.apply(x, x.len() / l.inputs)
+    let out: Vec<u64> = []
+    for r in 0..y.len() / n {
+        let top = 0u64
+        for i in 1..n {
+            if y[r * n + i] > y[r * n + top] { top = i }
+        }
+        out.push(top)
+    }
+    out
+}
+
+priv fn Attention.apply(a: Attention, x: [f32], memory: [f32], heads: u64, table: Rotary) -> Vec<f32> {
+    let n = a.out.outputs
+    let (rows, steps) = (x.len() / n, memory.len() / n)
+    let q = a.q.apply(x, rows)
+    let kv = a.kv.apply(memory, steps)
+    a.out.apply(attend(q, n, rows, kv, 2 * n, steps, n, heads, a.q.kernel is .Rounded(_), table), rows)
+}
+
+/// memory は、拍の層が見る文字の値
+priv fn Reader.run(r: Reader, layers: [ReadingLayer], mut x: Vec<f32>, rows: u64, memory: [f32]) {
+    let table = Rotary.still(std.num.max(rows, memory.len() / r.channels), r.channels / r.heads)
+    for l in layers {
+        let y = x.clone()
+        l.norm1.apply(mut y)
+        add(mut x, l.attention.apply(y, y, r.heads, table))
+        if l.cross is .Some((norm, attention)) {
+            let y = x.clone()
+            norm.apply(mut y)
+            add(mut x, attention.apply(y, memory, r.heads, table))
+        }
+        let y = x.clone()
+        l.norm2.apply(mut y)
+        let wide = l.expand.apply(y, rows)
+        for i in 0..wide.len() { wide[i] = std.f32.max(wide[i], 0.0f32) }
+        add(mut x, l.project.apply(wide, rows))
+    }
+}
+
+/// 枠ごとの答えから、続く同じ答えと「なし」と印を除いたカナ。それぞれに、文字の位置が付く
+priv fn Reader.answer(r: Reader, x: [f32], count: u64) -> Vec<(str, u64)> {
+    let y = r.expand.apply(x, count)
+    let width = r.slot_values.len()
+    for t in 0..count { add(mut y[t * width..(t + 1) * width], r.slot_values) }
+    r.run(r.slot_encoder, mut y, count * r.slots, [])
+    r.norm.apply(mut y)
+    let out: Vec<(str, u64)> = []
+    let previous = 0u64
+    let chosen = best(r.out, y)
+    for at in 0..chosen.len() {
+        let c = chosen[at]
+        if c != previous && c != 0 && !is_one_of(r.answers[c], ["'", "/", "_", "？"]) { out.push((r.answers[c].clone(), at / r.slots)) }
+        previous = c
+    }
+    out
+}

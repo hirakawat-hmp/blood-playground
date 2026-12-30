@@ -1,0 +1,58 @@
+namespace blood_chibi_tts
+
+/// [0, 1) の一様乱数。種と番号だけで決まる
+@inline(always)
+@overflow(wrap)
+priv fn uniform(seed: u32, k: u32) -> f32 {
+    let state = seed + 0x9E3779B9u32 + 0x6D2B79F5u32 * (k + 1u32)
+    let z = (state ^ (state >> 15)) * (state | 1u32)
+    z = z ^ (z + (z ^ (z >> 7)) * (z | 61u32))
+    // 上位 24 ビット。i32 を通すと、小数への変換が SIMD の 1 命令になる
+    ((z ^ (z >> 14)) >> 8).to_i32().to_f32() * 5.9604645e-8f32
+}
+
+@inline(always)
+priv fn interleave(mut out: [f32], radius: [f32], cos: [f32], sin: [f32]) {
+    let n = out.len()
+    for k in 0..n / 2 {
+        out[2 * k] = radius[k] * cos[k]
+        out[2 * k + 1] = radius[k] * sin[k]
+    }
+    if n % 2 == 1 { out[n - 1] = radius[n / 2] * cos[n / 2] }
+}
+
+/// 標準正規分布の乱数を、Box と Muller の方法で count 個作る。本家の chibi-runtime と同じ並び
+fn gaussian(count: u64, seed: u32) -> Vec<f32> {
+    let out = Vec.filled<f32>(count, 0.0f32)
+    let radius = [0.0f32; 256]
+    let cos = [0.0f32; 256]
+    let sin = [0.0f32; 256]
+    let at = 0u64
+    while at < count {
+        let first = at.to_u32()
+        for k in 0..256 {
+            let j = first.wrapping_add(k.to_u32().wrapping_mul(2u32))
+            radius[k] = std.f32.sqrt(-2.0f32 * ln(1.0f32 - uniform(seed, j)))
+            let (s, c) = sin_cos(6.2831855f32 * uniform(seed, j.wrapping_add(1u32)))
+            sin[k] = s
+            cos[k] = c
+        }
+        let n = std.num.min(512u64, count - at)
+        interleave(mut out[at..at + n], radius, cos, sin)
+        at = at + n
+    }
+    out
+}
+
+test "noise has zero mean and unit variance" {
+    let noise = gaussian(1000001, 7u32)
+    assert noise.len() == 1000001
+    let sum = 0.0f64
+    let square = 0.0f64
+    for v in noise {
+        sum = sum + v.to_f64()
+        square = square + v.to_f64() * v.to_f64()
+    }
+    assert std.f64.abs(sum / 1000001.0) < 0.005
+    assert std.f64.abs(square / 1000001.0 - 1.0) < 0.01
+}

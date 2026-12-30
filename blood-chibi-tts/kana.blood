@@ -1,0 +1,199 @@
+namespace blood_chibi_tts
+
+const KANA: str = "ア a イ i ウ u エ e オ o カ k,a キ k,i ク k,u ケ k,e コ k,o ガ g,a ギ g,i グ g,u ゲ g,e ゴ g,o サ s,a シ sh,i ス s,u セ s,e ソ s,o ザ z,a ジ j,i ズ z,u ゼ z,e ゾ z,o タ t,a チ ch,i ツ ts,u テ t,e ト t,o ダ d,a ヂ j,i ヅ z,u デ d,e ド d,o ナ n,a ニ n,i ヌ n,u ネ n,e ノ n,o ハ h,a ヒ h,i フ f,u ヘ h,e ホ h,o バ b,a ビ b,i ブ b,u ベ b,e ボ b,o パ p,a ピ p,i プ p,u ペ p,e ポ p,o マ m,a ミ m,i ム m,u メ m,e モ m,o ヤ y,a ユ y,u ヨ y,o ラ r,a リ r,i ル r,u レ r,e ロ r,o ワ w,a ヰ i ヱ e ヲ o ン N ッ cl ヴ v,u ヷ v,a ヸ v,i ヹ v,e ヺ v,o ァ a ィ i ゥ u ェ e ォ o ャ y,a ュ y,u ョ y,o ヮ w,a ファ f,a フィ f,i フェ f,e フォ f,o フュ fy,u フャ fy,a フョ fy,o ティ t,i ディ d,i トゥ t,u ドゥ d,u テュ ty,u デュ dy,u テャ ty,a テョ ty,o デャ dy,a デョ dy,o ウィ w,i ウェ w,e ウォ w,o ヴァ v,a ヴィ v,i ヴェ v,e ヴォ v,o ツァ ts,a ツィ ts,i ツェ ts,e ツォ ts,o スィ s,i ズィ z,i イェ y,e クァ kw,a クィ kw,i クェ kw,e クォ kw,o クヮ kw,a グァ gw,a グィ gw,i グェ gw,e グォ gw,o グヮ gw,a"
+/// ャュョェ が付くと、子音が変わるカナ
+const PALATAL: str = "キ ky ギ gy シ sh ジ j チ ch ニ ny ヒ hy ビ by ピ py ミ my リ ry ヂ j"
+
+/// カナ 1 拍 -> 音素
+priv fn kana_table() -> Map<str, Vec<str>> {
+    let out = Map.new<str, Vec<str>>()
+    let f = KANA.split(" ")
+    for i in 0..f.len() / 2 { out.insert(f[2 * i].clone(), f[2 * i + 1].split(",")) }
+    let f = PALATAL.split(" ")
+    for i in 0..f.len() / 2 {
+        for end in ["ャa", "ュu", "ョo", "ェe"] {
+            out.insert("${f[2 * i]}${end[0..3]}", [f[2 * i + 1].clone(), end[3..4].clone()])
+        }
+    }
+    out
+}
+
+/// 読みのモデルが拍ごとに出す答え
+@derive(Copy)
+struct Accent {
+    /// このあとで声が下がる
+    falls: bool
+    /// 前の母音を伸ばした音として読む(コウ を コー と読むなど)
+    long: bool
+    /// このあとの境目。0 はなし、1 は句の境目、2 は間
+    boundary: u64
+}
+
+struct Kana { phones: Map<str, Vec<str>> }
+
+fn Kana.new() -> Kana { Kana { phones: kana_table() } }
+
+/// カナを拍に分ける。ー、ッ、ンも 1 拍になる
+fn Kana.moras(k: Kana, kana: str) -> Vec<str> {
+    let c = scalars(kana)
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < c.len() {
+        let two = if i + 1 < c.len() { string_of(c[i..i + 2]) } else { "" }
+        if k.phones.contains(two) {
+            out.push(move two)
+            i = i + 2
+        } else {
+            out.push(string_of(c[i..i + 1]))
+            i = i + 1
+        }
+    }
+    out
+}
+
+/// アクセント句 1 つ分の音素。ー は前の母音(ンー はン)を繰り返す
+fn Kana.phones_of(k: Kana, moras: [str]) -> Option<Vec<Vec<str>>> {
+    let out: Vec<Vec<str>> = []
+    let vowel = ""
+    for m in moras {
+        let n = out.len()
+        let phones: Vec<str> = []
+        if m != "ー" {
+            let .Some(known) = k.phones.lookup(m) else { return .None }
+            phones = move known
+        } else if n > 0 && out[n - 1][0] == "N" {
+            phones = ["N"]
+        } else if !vowel.is_empty() {
+            phones = [vowel.clone()]
+        } else {
+            return .None
+        }
+        let last = phones[phones.len() - 1].clone()
+        if is_one_of(last, VOWELS) { vowel = move last }
+        out.push(move phones)
+    }
+    .Some(move out)
+}
+
+/// 拍とその答えを、声のモデルの読み(`ko1 N2 ni2` の形)にする。読める音がなければ None。
+/// ending は文末の記号で、空のこともある
+fn Kana.written(k: Kana, moras: [str], accents: [Accent], ending: str) -> Option<str> {
+    if moras.len() == 0 { return .None }
+    let out = "<bos>"
+    let previous = ""
+    let first = 0u64
+    while first < moras.len() {
+        let end = first + 1
+        while end < moras.len() && accents[end - 1].boundary == 0 { end = end + 1 }
+        let .Some(spoken) = k.phones_of(moras[first..end]) else { return .None }
+        let count = end - first
+        let nucleus = 0u64
+        while nucleus < count && !accents[first + nucleus].falls { nucleus = nucleus + 1 }
+        for j in 0..count {
+            let a = accents[first + j]
+            let phones = spoken[j].clone()
+            let stretched = previous == "o" && phones[0] == "u" || previous == "e" && phones[0] == "i"
+            if a.long && stretched { phones = [previous.clone()] }
+            let last = phones[phones.len() - 1].clone()
+            previous = if is_one_of(last, VOWELS) { move last } else { "" }
+            // 東京式のアクセント。最初の拍は低く、2 拍目から下がる所まで高い。最初の拍で下がるときだけ、最初が高い
+            let pitch = if j + 1 == count && a.falls || j == nucleus { "3" } else if j > nucleus || j == 0 { "1" } else { "2" }
+            out.push(" ${std.text.join(phones, "")}$pitch")
+        }
+        if end < moras.len() { out.push(if accents[end - 1].boundary == 1 { " <sp>" } else { " _" }) }
+        first = end
+    }
+    if !ending.is_empty() { out.push(" $ending") }
+    .Some("$out <eos>")
+}
+
+/// 文の最後の単語より後ろの記号から、文末の種類(`?`、`!`、`_`、なし)を決める。text は NFKC にしておく
+fn ending(u: Unicode, text: str) -> str {
+    let c = trimmed(scalars(text))
+    let start = c.len()
+    while start > 0 && !u.is_word_char(c[start - 1]) && c[start - 1] != '_' { start = start - 1 }
+    let marks = string_of(c[start..c.len()])
+    if marks.contains("?") { "?" } else if marks.contains("!") { "!" } else if trimmed(c[start..c.len()]).len() > 0 { "_" } else { "" }
+}
+
+/// カナと印で書いた読みを、拍とその答えにする。ひらがなでもよい。
+/// `'` はその拍の後で下がる、`/` は句の境目、`_` は間、`:` は直前の母音を伸ばす(コウ: は コー)
+fn Kana.marked(k: Kana, reading: str) -> (Vec<str>, Vec<Accent>) {
+    let moras: Vec<str> = []
+    let accents: Vec<Accent> = []
+    let first = 0u64
+    let phrase: Vec<u32> = []
+    let falls: Vec<u64> = []
+    let longs: Vec<u64> = []
+    for c in scalars("$reading ") {
+        if c == '\'' {
+            falls.push(k.moras(string_of(phrase)).len())
+        } else if c == ':' {
+            longs.push(k.moras(string_of(phrase)).len())
+        } else if c == '/' || c == '_' || c == ' ' {
+            for m in k.moras(string_of(phrase)) {
+                moras.push(m.clone())
+                accents.push(Accent { falls: false, long: false, boundary: 0 })
+            }
+            // 句の先頭の ' は、下がらないという意味になる
+            for n in falls {
+                if n > 0 { accents[first + n - 1].falls = true }
+            }
+            for n in longs {
+                if n > 0 { accents[first + n - 1].long = true }
+            }
+            if moras.len() > first && c != ' ' { accents[moras.len() - 1].boundary = if c == '/' { 1 } else { 2 } }
+            first = moras.len()
+            phrase.clear()
+            falls.clear()
+            longs.clear()
+        } else if c != 0xff1fu32 {
+            phrase.push(if c >= 0x3041u32 && c <= 0x3096u32 { c + 0x60u32 } else { c })
+        }
+    }
+    (moras, accents)
+}
+
+/// marked と逆に、拍とその答えを、本家の read と同じ印の付いた読みにする
+fn tokens(moras: [str], accents: [Accent]) -> str {
+    let out = ""
+    for j in 0..moras.len() {
+        out.push(moras[j])
+        if accents[j].falls { out.push("'") }
+        if j + 1 < moras.len() { out.push(["", "/", "_"][accents[j].boundary]) }
+    }
+    out
+}
+
+priv fn reads(text: str, reading: str) -> str {
+    let k = Kana.new()
+    let (moras, accents) = k.marked(reading)
+    k.written(moras, accents, ending(Unicode.new(), text)) ?? ""
+}
+
+test "pitch follows the accent" {
+    assert reads("今日は", "キョ'ウワ") == "<bos> kyo3 u1 wa1 <eos>"
+    assert reads("心が", "ココ'ロガ") == "<bos> ko1 ko3 ro1 ga1 <eos>"
+    assert reads("桜が。", "さくらが") == "<bos> sa1 ku2 ra2 ga2 _ <eos>"
+    assert reads("桜", "'サクラ") == "<bos> sa1 ku2 ra2 <eos>"
+    assert reads("花/が", "ハナ'/ガ'") == "<bos> ha1 na3 <sp> ga3 <eos>"
+    assert reads("晴れのち", "ハ'レノチ'") == "<bos> ha3 re1 no1 chi3 <eos>"
+    assert reads("はい、え?」", "ハ'イ_エ") == "<bos> ha3 i1 _ e1 ? <eos>"
+}
+
+test "long vowels are stretched" {
+    assert reads("高校!", "コウ:コウ") == "<bos> ko1 o2 ko2 u2 ! <eos>"
+    assert reads("時計", "トケイ:") == "<bos> to1 ke2 e2 <eos>"
+    assert reads("", "アンーー") == "<bos> a1 N2 N2 N2 <eos>"
+    assert reads("", "カッー") == "<bos> ka1 cl2 a2 <eos>"
+    assert reads("甥", "オイ:") == "<bos> o1 i2 <eos>"
+}
+
+test "what is not kana is not read" {
+    assert reads("ー", "ー") == "" && reads("", "漢") == "" && reads("", "") == ""
+}
+
+test "marks are written back" {
+    let (moras, accents) = Kana.new().marked("コ/ンニ'チワ_ハ'イ'")
+    assert tokens(moras, accents) == "コ/ンニ'チワ_ハ'イ'"
+}

@@ -1,0 +1,156 @@
+namespace blood_chibi_tts
+
+/// Unicode の正規化(NFKC)と、文字や数字の判定
+struct Unicode {
+    apart: Map<u32, Vec<u32>>
+    joined: Map<u64, u32>
+    classes: Map<u32, u64>
+    words: Vec<u32>
+}
+
+priv fn hex(text: str) -> u32 {
+    let v = 0u32
+    for b in std.bytes.of_str(text) { v = v * 16u32 + if b >= 'a' { b - 'a' + 10u8 } else { b - '0' }.to_u32() }
+    v
+}
+
+fn Unicode.new() -> Unicode {
+    let apart = Map.new<u32, Vec<u32>>()
+    for line in APART.split("\n") {
+        let c = scalars(line)
+        apart.insert(c[0], c.slice(1, c.len()))
+    }
+    let joined = Map.new<u64, u32>()
+    for line in JOINED.split("\n") {
+        let c = scalars(line)
+        joined.insert(pair(c[0], c[1]), c[2])
+    }
+    let classes = Map.new<u32, u64>()
+    let f = CLASSES.split(" ")
+    for i in 0..f.len() / 2 {
+        let class = 0u64
+        for b in std.bytes.of_str(f[2 * i + 1]) { class = class * 10 + (b - '0').to_u64() }
+        classes.insert(hex(f[2 * i]), class)
+    }
+    Unicode { apart: move apart, joined: move joined, classes: move classes, words: [hex(v) for v in WORD_CHARS.split(" ")] }
+}
+
+priv fn pair(a: u32, b: u32) -> u64 { a.to_u64() * 2097152 + b.to_u64() }
+
+/// 文字の番号の並び
+fn scalars(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        let v: u32 = c
+        out.push(v)
+    }
+    out
+}
+
+fn string_of(chars: [u32]) -> str {
+    let out = ""
+    for c in chars { std.text.push_scalar(mut out, c) }
+    out
+}
+
+/// 全角の英数字、半角のカナ、㌔ のような記号などを、ふつうの文字にそろえる
+fn Unicode.nfkc(n: Unicode, text: str) -> str {
+    let d: Vec<u32> = []
+    for c in scalars(text) {
+        if c >= 0xac00u32 && c < 0xd7a4u32 {
+            let s = c - 0xac00u32
+            d.push(0x1100u32 + s / 588u32)
+            d.push(0x1161u32 + s % 588u32 / 28u32)
+            if s % 28u32 > 0u32 { d.push(0x11a7u32 + s % 28u32) }
+        } else {
+            match n.apart.lookup(c) {
+                .Some(parts) => for p in parts { d.push(p) }
+                .None => d.push(c)
+            }
+        }
+    }
+    // 結合文字を番号の順に並べる
+    let class = [n.classes.lookup(c) ?? 0 for c in d]
+    for i in 1..std.num.max(d.len(), 1u64) {
+        let j = i
+        while j > 0 && class[j] > 0 && class[j - 1] > class[j] {
+            let (c, k) = (d[j], class[j])
+            d[j] = d[j - 1]
+            class[j] = class[j - 1]
+            d[j - 1] = c
+            class[j - 1] = k
+            j = j - 1
+        }
+    }
+    let out: Vec<u32> = []
+    let starter: Option<u64> = .None
+    let last_class = 0u64
+    for i in 0..d.len() {
+        if joins(n, mut out, starter, last_class, class[i], d[i]) { continue }
+        if class[i] == 0 { starter = .Some(out.len()) }
+        last_class = class[i]
+        out.push(d[i])
+    }
+    string_of(out)
+}
+
+/// c を、前にある基底文字 out[starter] と合わせられれば合わせる
+priv fn joins(n: Unicode, mut out: Vec<u32>, starter: Option<u64>, last_class: u64, class: u64, c: u32) -> bool {
+    let .Some(at) = starter else { return false }
+    // 間に同じか大きい番号の結合文字があると、合わせない
+    if out.len() > at + 1 && last_class >= class { return false }
+    let a = out[at]
+    if a >= 0x1100u32 && a < 0x1113u32 && c >= 0x1161u32 && c < 0x1176u32 {
+        out[at] = 0xac00u32 + ((a - 0x1100u32) * 21u32 + (c - 0x1161u32)) * 28u32
+        return true
+    }
+    if a >= 0xac00u32 && a < 0xd7a4u32 && (a - 0xac00u32) % 28u32 == 0u32 && c > 0x11a7u32 && c < 0x11c3u32 {
+        out[at] = a + (c - 0x11a7u32)
+        return true
+    }
+    let .Some(whole) = n.joined.lookup(pair(a, c)) else { return false }
+    out[at] = whole
+    true
+}
+
+/// 文字か数字なら true、記号や空白なら false
+fn Unicode.is_word_char(n: Unicode, c: u32) -> bool {
+    let low = 0u64
+    let high = n.words.len() / 2
+    while low < high {
+        let middle = (low + high) / 2
+        if n.words[2 * middle + 1] < c { low = middle + 1 } else { high = middle }
+    }
+    2 * low < n.words.len() && n.words[2 * low] <= c
+}
+
+/// JavaScript の \s と同じ範囲の空白
+fn is_space(c: u32) -> bool {
+    c >= 9u32 && c <= 13u32 || c == 32u32 || c == 0xa0u32 || c == 0x1680u32 || c >= 0x2000u32 && c <= 0x200au32
+        || c == 0x2028u32 || c == 0x2029u32 || c == 0x202fu32 || c == 0x205fu32 || c == 0x3000u32 || c == 0xfeffu32
+}
+
+/// 前後の空白を除いた範囲
+fn trimmed(c: [u32]) -> Vec<u32> {
+    let from = 0u64
+    let to = c.len()
+    while from < to && is_space(c[from]) { from = from + 1 }
+    while to > from && is_space(c[to - 1]) { to = to - 1 }
+    c[from..to].to_vec()
+}
+
+test "text is normalized" {
+    let n = Unicode.new()
+    assert n.nfkc("ＡＢＣ１２３とｶﾀｶﾅ、ﾊﾟﾋﾞﾌﾟ") == "ABC123とカタカナ、パビプ"
+    assert n.nfkc("㈱と㌔と①") == "(株)とキロと1"
+    assert n.nfkc("か\u{3099}き") == "がき"
+    assert n.nfkc("a\u{301}\u{323}") == "\u{1ea1}\u{301}"
+    assert n.nfkc("\u{1112}\u{1161}\u{11ab}국") == "한국"
+    assert n.nfkc("") == ""
+}
+
+test "letters and digits are word characters" {
+    let n = Unicode.new()
+    for c in scalars("aZ9あー々漢é") { assert n.is_word_char(c) }
+    for c in scalars("。、 「♪😀_・") { assert !n.is_word_char(c) }
+}

@@ -1,0 +1,128 @@
+namespace blood_chibi_tts
+
+// 文章を、1 回で読む長さに分ける。本家の chibi_tts.text と同じ規則
+
+const ENDS: str = "。．！？!?…"
+const OPENING: str = "「『（(【〈《“‘"
+const CLOSING: str = "」』）)】〉》\"'”’"
+const PAUSES: str = "、，,"
+
+priv fn among(set: str, c: u32) -> bool {
+    for v in scalars(set) {
+        if v == c { return true }
+    }
+    false
+}
+
+/// 終わりの記号がない文章に「。」を足す。ないと、声が下がらずに途切れる
+pub fn finished(text: str) -> str {
+    let c = scalars(text)
+    let end = c.len()
+    while end > 0 && is_space(c[end - 1]) { end = end - 1 }
+    if end == 0 { return text.clone() }
+    let last = end
+    while last > 0 && among(CLOSING, c[last - 1]) { last = last - 1 }
+    if last > 0 && (among(ENDS, c[last - 1]) || among(PAUSES, c[last - 1])) { return text.clone() }
+    "${string_of(c[0..end])}。"
+}
+
+/// 文に分ける。かっこの中と、１．５ のような小数点では分けない
+pub fn Reader.sentences(r: Reader, text: str) -> Vec<str> { split_text(r.unicode, text) }
+
+fn split_text(u: Unicode, text: str) -> Vec<str> {
+    let parts: Vec<Vec<u32>> = []
+    for line in text.replace("\r", "\n").split("\n") {
+        let c: Vec<u32> = []
+        for v in trimmed(scalars(line)) {
+            // 続く空白は 1 つにする
+            if !is_space(v) { c.push(v) } else if c[c.len() - 1] != ' ' { c.push(32u32) }
+        }
+        let current: Vec<u32> = []
+        let depth = 0u64
+        let ended = false
+        for i in 0..c.len() {
+            // 終わりの記号に続く閉じかっこや記号は、前の文に付ける
+            if ended && (among(CLOSING, c[i]) || among(ENDS, c[i])) {
+                parts[parts.len() - 1].push(c[i])
+                continue
+            }
+            ended = false
+            current.push(c[i])
+            let point = c[i] == '．' && i > 0 && i + 1 < c.len() && is_decimal(c[i - 1]) && is_decimal(c[i + 1])
+            if among(OPENING, c[i]) {
+                depth = depth + 1
+            } else if among(CLOSING, c[i]) && depth > 0 {
+                depth = depth - 1
+            } else if among(ENDS, c[i]) && depth == 0 && !point {
+                parts.push(current.clone())
+                current.clear()
+                ended = true
+            }
+        }
+        if trimmed(current).len() > 0 { parts.push(move current) }
+    }
+    // 記号だけの部分は、前の文に付ける
+    let merged: Vec<Vec<u32>> = []
+    for part in parts {
+        let spoken = has_word(u, part)
+        if spoken || merged.len() == 0 { merged.push(part.clone()) } else {
+            for v in part { merged[merged.len() - 1].push(v) }
+        }
+    }
+    let out: Vec<str> = []
+    for part in merged {
+        if has_word(u, part) { out.push(string_of(trimmed(part))) }
+    }
+    out
+}
+
+priv fn is_decimal(c: u32) -> bool { c >= '0' && c <= '9' || c >= '０' && c <= '９' }
+
+priv fn has_word(u: Unicode, c: [u32]) -> bool {
+    for v in c {
+        if u.is_word_char(v) { return true }
+    }
+    false
+}
+
+/// 長すぎる文を、読点などの後で分ける。なければ半分にする。1 文字なら空
+fn shorter(text: str) -> Vec<str> {
+    let c = scalars(text)
+    let out: Vec<str> = []
+    let from = 0u64
+    for i in 0..c.len() {
+        if among("、，,；;：:", c[i]) || i + 1 == c.len() {
+            out.push(string_of(c[from..i + 1]))
+            from = i + 1
+        }
+    }
+    if out.len() > 1 { return out }
+    if c.len() < 2 { return [] }
+    let half = (c.len() + 1) / 2
+    [string_of(c[0..half]), string_of(c[half..c.len()])]
+}
+
+test "text is cut after final marks" {
+    let u = Unicode.new()
+    for (text, want) in [
+        ("はい。いいえ！？　そう…", "はい。|いいえ！？|そう…"),
+        ("「行く。帰る。」と言う。", "「行く。帰る。」と言う。"),
+        ("行こう！」\r\n次", "行こう！」|次"),
+        ("１．５倍．次", "１．５倍．|次"),
+        ("ab.c  d", "ab.c d"),
+        ("はい。 ♪\n…", "はい。 ♪…"),
+        (" …\n♪", ""),
+    ] { assert std.text.join(split_text(u, text), "|") == want }
+}
+
+test "a final mark is added" {
+    for (text, want) in [("はい \n", "はい。"), ("「はい」", "「はい」。"), ("「はい。」", "「はい。」"), ("はい、", "はい、"), (" ", " ")] {
+        assert finished(text) == want
+    }
+}
+
+test "long sentences are cut" {
+    for (text, want) in [("あ、い：う", "あ、|い：|う"), ("あいう、", "あい|う、"), ("あいう", "あい|う"), ("あ", "")] {
+        assert std.text.join(shorter(text), "|") == want
+    }
+}

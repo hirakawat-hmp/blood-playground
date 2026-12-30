@@ -1,0 +1,136 @@
+namespace blood_chibi_tts
+
+/// モデルに渡す音素の番号とピッチの値
+pub struct Tokens {
+    ids: Vec<u64>
+    stress: Vec<u64>
+}
+
+priv struct Mora {
+    /// 直前の子音。なければ空
+    onset: str
+    /// モーラの最後の記号の位置
+    end: u64
+    pitch: u64
+    /// 後ろの境目の記号。なければ空
+    after: str
+}
+
+const VOICELESS: [str; 15] = ["k", "s", "t", "h", "p", "f", "sh", "ch", "ts", "ky", "hy", "py", "fy", "ty", "kw"]
+const FRICATIVES: [str; 6] = ["s", "sh", "h", "f", "hy", "fy"]
+const BREAKS: [str; 4] = ["_", "?", "!", "<eos>"]
+
+/// `<bos> ko1 N2 ni2 chi2 wa2 _ <eos>` のような読みを、モデルの入力にする。
+/// 音素に続く数字はピッチで、1 が低い、2 が高い、3 が高くて直後に下がる
+pub fn Model.tokens(m: Model, written: str) -> Tokens fails { BadInput } {
+    let symbols: Vec<str> = []
+    let stress: Vec<u64> = []
+    for word in written.split(" ") {
+        if word.is_empty() { continue }
+        let last = word.byte(word.len() - 1)
+        if last < '1' || last > '3' {
+            if !is_one_of(word, NOT_PHONES) || word == "<pad>" { fail BadInput { why: "読みに使えない記号です: $word" } }
+            symbols.push(word.clone())
+            stress.push(0)
+            continue
+        }
+        let rest = word[0..word.len() - 1]
+        while !rest.is_empty() {
+            let phone = m.longest_phone(rest)
+            if phone.is_empty() { fail BadInput { why: "読みに使えない音素です: $word" } }
+            rest = rest[phone.len()..rest.len()]
+            symbols.push(move phone)
+            stress.push((last - '0').to_u64())
+        }
+    }
+    if symbols.len() < 3 || symbols[0] != "<bos>" || symbols[symbols.len() - 1] != "<eos>" {
+        fail BadInput { why: "読みは <bos> で始め、<eos> で終えてください" }
+    }
+    let spoken = devoiced(symbols, stress)
+    let ids: Vec<u64> = []
+    for s in spoken {
+        let at = 0u64
+        while at < m.config.symbols.len() && m.config.symbols[at] != s { at = at + 1 }
+        if at == m.config.symbols.len() { fail BadInput { why: "モデルにない記号です: $s" } }
+        ids.push(at)
+    }
+    // 声の下がる位置を区別しないモデルには、ただの高い拍として渡す
+    if m.config.pitch_values == 3 { stress = [std.num.min(v, 2u64) for v in stress] }
+    Tokens { ids: move ids, stress: move stress }
+}
+
+priv fn Model.longest_phone(m: Model, text: str) -> str {
+    let best = ""
+    for s in m.config.symbols {
+        let known = !is_one_of(s, NOT_PHONES) && s != "<unk>"
+        if known && s.len() > best.len() && text.starts_with(s) { best = s.clone() }
+    }
+    best
+}
+
+/// 本家の規則 devoice-v2。無声子音にはさまれた i と u などを、無声の I と U にする
+fn devoiced(symbols: [str], stress: [u64]) -> Vec<str> {
+    let moras: Vec<Mora> = []
+    let onset = ""
+    for i in 0..symbols.len() {
+        let s = symbols[i]
+        if s == "<sp>" || is_one_of(s, BREAKS) {
+            let n = moras.len()
+            if n > 0 && (moras[n - 1].after.is_empty() || moras[n - 1].after == "<sp>") { moras[n - 1].after = s.clone() }
+        } else if is_one_of(s, VOWELS) || s == "N" || s == "cl" {
+            moras.push(Mora { onset: onset.clone(), end: i, pitch: stress[i], after: "" })
+            onset = ""
+        } else if s != "<bos>" {
+            onset = s.clone()
+        }
+    }
+    let out = symbols.to_vec()
+    let done = Vec.filled<bool>(moras.len(), false)
+    let k = 0u64
+    while k < moras.len() {
+        if !candidate(symbols, moras[k]) || (k > 0 && done[k - 1]) || !can_go(symbols, moras, k) {
+            k = k + 1
+            continue
+        }
+        // 摩擦音の前で候補が 2 つ続くときは、後ろのほうを無声にする
+        let inside = k + 1 < moras.len() && !is_one_of(moras[k].after, BREAKS)
+        if inside && is_one_of(moras[k + 1].onset, FRICATIVES) && candidate(symbols, moras[k + 1]) && can_go(symbols, moras, k + 1) {
+            done[k + 1] = true
+            k = k + 2
+            continue
+        }
+        done[k] = true
+        k = k + 1
+    }
+    for j in 0..moras.len() {
+        if done[j] { out[moras[j].end] = if symbols[moras[j].end] == "i" { "I" } else { "U" } }
+    }
+    out
+}
+
+priv fn candidate(symbols: [str], m: Mora) -> bool {
+    (symbols[m.end] == "i" || symbols[m.end] == "u") && is_one_of(m.onset, VOICELESS)
+}
+
+priv fn can_go(symbols: [str], moras: [Mora], k: u64) -> bool {
+    let m = moras[k]
+    // 間や文末の前では「す」だけ
+    if is_one_of(m.after, BREAKS) || k + 1 == moras.len() { return m.onset == "s" && symbols[m.end] == "u" }
+    let next = moras[k + 1]
+    m.pitch != 3 && symbols[next.end] != "cl" && is_one_of(next.onset, VOICELESS)
+}
+
+test "vowels between voiceless consonants are devoiced" {
+    // 明日のです
+    let symbols = ["<bos>", "a", "sh", "i", "t", "a", "n", "o", "<sp>", "d", "e", "s", "u", "_", "<eos>"]
+    let stress = [0u64, 1, 2, 2, 3, 3, 1, 1, 0, 1, 1, 1, 1, 0, 0]
+    let out = devoiced(symbols, stress)
+    assert out[3] == "I"
+    assert out[12] == "U"
+    assert out[1] == "a"
+}
+
+test "a vowel where the pitch falls stays voiced" {
+    let out = devoiced(["<bos>", "k", "i", "t", "a", "<eos>"], [0u64, 3, 3, 1, 1, 0])
+    assert out[2] == "i"
+}

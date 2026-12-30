@@ -1,0 +1,6 @@
+Package {
+    name: "blood_chibi_tts"
+    version: "0.1.0"
+    entry: "blood_chibi_tts.main"
+    deps: [Dep { name: "gguf", source: .Blood }]
+}
