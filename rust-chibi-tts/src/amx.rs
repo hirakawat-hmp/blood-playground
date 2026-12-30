@@ -20,6 +20,14 @@ pub fn ready() -> bool {
     *READY
 }
 
+/// 16 ビット小数(bfloat16)の掛け算もできるか。
+pub fn ready_for_halves() -> bool {
+    // 仮想マシンの中では cpuid が数十マイクロ秒かかるので、1 回だけ調べる
+    static READY: LazyLock<bool> =
+        LazyLock::new(|| ready() && std::arch::x86_64::__cpuid_count(7, 0).edx & 1 << 22 != 0);
+    *READY
+}
+
 #[cfg(target_os = "linux")]
 fn allowed() -> bool {
     // arch_prctl(ARCH_REQ_XCOMP_PERM, XFEATURE_XTILEDATA)。古い Linux なら失敗が返るだけ
@@ -99,6 +107,82 @@ impl Tiles {
                 y = inout(reg) x.as_ptr().add(second * groups) => _,
                 x_stride = in(reg) groups * 4,
                 w = inout(reg) panel.as_ptr() => _,
+                stride = in(reg) size_of::<Group>(),
+                second = in(reg) second,
+                count = inout(reg) groups / 16 => _,
+                out = in(reg) out.as_mut_ptr(),
+                out("tmm0") _, out("tmm1") _, out("tmm2") _, out("tmm3") _,
+                out("tmm4") _, out("tmm5") _, out("tmm6") _, out("tmm7") _,
+                options(nostack)
+            );
+        }
+    }
+
+    /// 上位と下位に分けた `x` [32 行, 組] と帯 1 つの積。下位どうしの積だけ省く。
+    /// 16 行ずつなので、`rows` が 16 以下なら後ろの 16 行は計算しない。
+    pub fn dot_halves(
+        &self,
+        x: (&[u8], &[u8]),
+        rows: usize,
+        panel: (&[Group], &[Group]),
+        out: &mut [[f32; WIDE]; 2 * ROWS],
+    ) {
+        assert!(ready_for_halves());
+        let groups = panel.0.len();
+        let stride = groups * 4;
+        assert!(groups > 0 && groups.is_multiple_of(16) && panel.1.len() == groups);
+        assert!(x.0.len() == 2 * ROWS * stride && x.1.len() == 2 * ROWS * stride);
+        let second = if rows > ROWS { ROWS * stride } else { 0 };
+        // SAFETY: 1 枚は 64 バイトを 16 行読む。x はどちらも 32 行、panel はどちらも 128 バイトの
+        // 組が 16 の倍数個、out は 128 バイトが 32 行あることを、上の assert と型で確かめてある
+        unsafe {
+            asm!(
+                "tilezero tmm0", "tilezero tmm1", "tilezero tmm2", "tilezero tmm3",
+                "2:",
+                // 小さい順に足す。x の上位 × 重みの下位
+                "tileloadd tmm4, [{high} + {x_stride}]",
+                "tileloadd tmm6, [{w_low} + {stride}]",
+                "tileloadd tmm7, [{w_low} + {stride} + 64]",
+                "tdpbf16ps tmm0, tmm4, tmm6",
+                "tdpbf16ps tmm1, tmm4, tmm7",
+                "test {second}, {second}",
+                "jz 3f",
+                "tileloadd tmm5, [{high_second} + {x_stride}]",
+                "tdpbf16ps tmm2, tmm5, tmm6",
+                "tdpbf16ps tmm3, tmm5, tmm7",
+                "3:",
+                // 上位 × 上位
+                "tileloadd tmm6, [{w_high} + {stride}]",
+                "tileloadd tmm7, [{w_high} + {stride} + 64]",
+                "tdpbf16ps tmm0, tmm4, tmm6",
+                "tdpbf16ps tmm1, tmm4, tmm7",
+                // x の下位 × 重みの上位
+                "tileloadd tmm4, [{low} + {x_stride}]",
+                "tdpbf16ps tmm0, tmm4, tmm6",
+                "tdpbf16ps tmm1, tmm4, tmm7",
+                "test {second}, {second}",
+                "jz 4f",
+                "tdpbf16ps tmm2, tmm5, tmm6",
+                "tdpbf16ps tmm3, tmm5, tmm7",
+                "tileloadd tmm5, [{low_second} + {x_stride}]",
+                "tdpbf16ps tmm2, tmm5, tmm6",
+                "tdpbf16ps tmm3, tmm5, tmm7",
+                "4:",
+                "add {high}, 64", "add {high_second}, 64", "add {low}, 64", "add {low_second}, 64",
+                "add {w_high}, 2048", "add {w_low}, 2048",
+                "dec {count}",
+                "jnz 2b",
+                "tilestored [{out} + {stride}], tmm0",
+                "tilestored [{out} + {stride} + 64], tmm1",
+                "tilestored [{out} + {stride} + 2048], tmm2",
+                "tilestored [{out} + {stride} + 2112], tmm3",
+                high = inout(reg) x.0.as_ptr() => _,
+                high_second = inout(reg) x.0.as_ptr().add(second) => _,
+                low = inout(reg) x.1.as_ptr() => _,
+                low_second = inout(reg) x.1.as_ptr().add(second) => _,
+                x_stride = in(reg) stride,
+                w_high = inout(reg) panel.0.as_ptr() => _,
+                w_low = inout(reg) panel.1.as_ptr() => _,
                 stride = in(reg) size_of::<Group>(),
                 second = in(reg) second,
                 count = inout(reg) groups / 16 => _,

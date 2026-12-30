@@ -1,5 +1,7 @@
 //! 行列の掛け算。右側の行列を先に帯に並べ替えておき、左側を 6 行ずつ掛ける。
 
+#[cfg(target_arch = "x86_64")]
+use crate::avx512::halves::{Bf16, Halves};
 use crate::math::{ROUND, exp, larger, reduce, smaller, sum};
 use crate::simd::{self, COLUMNS, Group, WIDE, wide};
 
@@ -14,6 +16,9 @@ pub enum Precision {
     /// 掛ける前に 8 ビットに丸め、整数で計算する。結果は少し変わる。
     /// shortcut: 速くなるのは AVX-512 VNNI がある CPU だけ。ほかの CPU でも速さが要るなら、専用の命令で書き足す
     Rounded,
+    /// 32 ビット小数を 16 ビット 2 つに分け、3 回掛けて足す。32 ビット小数とほとんど同じ精度で、速い。
+    /// 専用の命令(AMX-BF16)がない CPU では [`Exact`](Self::Exact) と同じ計算をする。
+    Halves,
 }
 
 /// 積を書く前にすること。
@@ -30,6 +35,8 @@ pub enum After {
 pub enum Packed {
     Exact(Panels),
     Rounded(Rounded),
+    #[cfg(target_arch = "x86_64")]
+    Halves(Halves, Bf16),
 }
 
 impl Packed {
@@ -41,8 +48,14 @@ impl Packed {
         fill: impl Fn(usize, &mut [f32]),
     ) -> Self {
         assert!(inputs > 0 && outputs > 0);
+        #[cfg(target_arch = "x86_64")]
+        if precision == Precision::Halves
+            && let Some(cpu) = Bf16::find()
+        {
+            return Packed::Halves(cpu.pack(inputs, outputs, fill), cpu);
+        }
         match precision {
-            Precision::Exact => Packed::Exact(Panels::new(inputs, outputs, fill)),
+            Precision::Exact | Precision::Halves => Packed::Exact(Panels::new(inputs, outputs, fill)),
             Precision::Rounded => Packed::Rounded(Rounded::new(inputs, outputs, fill)),
         }
     }
@@ -52,20 +65,23 @@ impl Packed {
         match self {
             Packed::Exact(w) => w.multiply(x, out),
             Packed::Rounded(w) => w.multiply(x, out),
+            #[cfg(target_arch = "x86_64")]
+            Packed::Halves(w, cpu) => cpu.multiply(w, x, &vec![0.0; w.outputs], After::Write, out),
         }
     }
 
     /// 行ごとに `scores * scale` をソフトマックスで割合にし、それとの積を `out` に書く。`scores` は壊れる。
     pub fn mix(&self, scores: &mut [f32], scale: f32, out: &mut [f32]) {
-        match self {
-            Packed::Exact(w) => {
-                for row in scores.chunks_exact_mut(w.inputs) {
-                    wide(|| softmax(row, scale));
-                }
-                w.multiply(scores, out);
-            }
-            Packed::Rounded(w) => w.mix(scores, scale, out),
+        let inputs = match self {
+            Packed::Exact(w) => w.inputs,
+            Packed::Rounded(w) => return w.mix(scores, scale, out),
+            #[cfg(target_arch = "x86_64")]
+            Packed::Halves(w, _) => w.inputs,
+        };
+        for row in scores.chunks_exact_mut(inputs) {
+            wide(|| softmax(row, scale));
         }
+        self.multiply(scores, out);
     }
 }
 

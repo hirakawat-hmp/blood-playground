@@ -1,7 +1,7 @@
 //! 本家の PyTorch 版が出した数値と比べる。長さが違うか、音声の SN 比が 40 dB 未満なら失敗する。
 //! `--rounded` なら、本家の chibi-runtime(同じく 8 ビットに丸める)の誤差より大きいときに失敗する。
 //!
-//!   cargo run --release --example reference -- <bench/chibi-tts の data フォルダ> [--rounded]
+//!   cargo run --release --example reference -- <bench/chibi-tts の data フォルダ> [--rounded | --bf16]
 
 use std::fs;
 use std::path::Path;
@@ -17,8 +17,13 @@ fn npy<T>(path: &Path, value: fn([u8; 4]) -> T) -> Vec<T> {
 
 fn main() {
     let folder = std::env::args().nth(1).expect("data フォルダを指定してください");
-    let rounded = std::env::args().any(|a| a == "--rounded");
-    let precision = if rounded { Precision::Rounded } else { Precision::Exact };
+    let precision = match std::env::args().nth(2).as_deref() {
+        None => Precision::Exact,
+        Some("--rounded") => Precision::Rounded,
+        Some("--bf16") => Precision::Halves,
+        Some(other) => panic!("{other} というオプションはありません"),
+    };
+    let rounded = precision == Precision::Rounded;
     let folder = Path::new(&folder);
     let model = Model::new(&fs::read(folder.join("models/chibi-tts-int4.gguf")).unwrap(), precision).unwrap();
     let mut cases: Vec<_> =

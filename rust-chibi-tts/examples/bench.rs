@@ -1,6 +1,6 @@
 //! bench/chibi-tts の条件で、声と読みのモデルの速さを測る。
 //!
-//!   cargo run --release --example bench -- <bench/chibi-tts の data フォルダ> [--rounded]
+//!   cargo run --release --example bench -- <bench/chibi-tts の data フォルダ> [--rounded | --bf16]
 
 use std::fs;
 use std::time::Instant;
@@ -9,8 +9,12 @@ use rust_chibi_tts::{Model, Options, Precision, Reader, Words, speak};
 
 fn main() {
     let folder = std::env::args().nth(1).expect("data フォルダを指定してください");
-    let rounded = std::env::args().any(|a| a == "--rounded");
-    let precision = if rounded { Precision::Rounded } else { Precision::Exact };
+    let precision = match std::env::args().nth(2).as_deref() {
+        None => Precision::Exact,
+        Some("--rounded") => Precision::Rounded,
+        Some("--bf16") => Precision::Halves,
+        Some(other) => panic!("{other} というオプションはありません"),
+    };
     let read = |name: &str| fs::read(format!("{folder}/{name}")).unwrap_or_else(|e| panic!("{name}: {e}"));
     let text = |name: &str| String::from_utf8(read(name)).unwrap();
     let model = Model::new(&read("models/chibi-tts-int4.gguf"), precision).unwrap();
