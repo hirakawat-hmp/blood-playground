@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/header.svg" alt="blood-chibi-tts" width="100%">
+</p>
+
 # blood-chibi-tts
 
 日本語音声合成モデル [chibi-tts](https://github.com/simulacra-inc/chibi-tts) の推論を [Blood](https://github.com/anomalyco/blood) で一から書いたもの。漢字かな交じりの文章を渡すと、読みのモデル [chibi-yomi](https://github.com/simulacra-inc/chibi-yomi) で読みとアクセントを決め、24 kHz の音声を作る。CPU だけで動き、行列計算、FFT、Unicode の正規化も Blood で書いてある(外の C ライブラリは使わない)。
