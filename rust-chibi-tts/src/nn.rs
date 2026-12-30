@@ -2,6 +2,7 @@
 
 use crate::math::{gelu, sum};
 use crate::matrix::{Packed, Precision};
+use crate::simd::wide;
 
 pub struct Linear {
     pub weight: Packed,
@@ -26,9 +27,11 @@ pub fn add(x: &mut [f32], y: &[f32]) {
 }
 
 pub fn gelu_all(x: &mut [f32]) {
-    for v in x {
-        *v = gelu(*v);
-    }
+    wide(|| {
+        for v in x {
+            *v = gelu(*v);
+        }
+    });
 }
 
 pub struct LayerNorm {
