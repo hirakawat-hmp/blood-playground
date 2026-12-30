@@ -4,7 +4,7 @@ use crate::{Error, Utterance};
 
 pub(crate) const BOS: &str = "<bos>";
 pub(crate) const EOS: &str = "<eos>";
-const SP: &str = "<sp>";
+pub(crate) const SP: &str = "<sp>";
 /// アクセントの山。この音のあとで声が下がる。
 const FALL: usize = 3;
 

@@ -107,6 +107,22 @@ impl Writer {
         }
     }
 
+    fn norm(&mut self, name: &str, width: usize) {
+        self.floats(&format!("{name}.weight"), &[width], 1.0, 0.3);
+        self.floats(&format!("{name}.bias"), &[width], 0.0, 0.3);
+    }
+
+    fn matrix(&mut self, name: &str, inputs: usize, outputs: usize) {
+        self.q4(&format!("{name}.weight"), &[outputs, inputs], (3.0 / inputs as f32).sqrt());
+        self.floats(&format!("{name}.bias"), &[outputs], 0.0, 0.1);
+    }
+
+    /// 4 ビットにしない行列。
+    fn small(&mut self, name: &str, inputs: usize, outputs: usize, spread: f32) {
+        self.floats(&format!("{name}.weight"), &[outputs, inputs], 0.0, spread);
+        self.floats(&format!("{name}.bias"), &[outputs], 0.0, spread);
+    }
+
     fn finish(self) -> Vec<u8> {
         let mut out = b"GGUF".to_vec();
         out.extend(3u32.to_le_bytes());
@@ -182,43 +198,104 @@ pub fn model(s: &Shape) -> Vec<u8> {
     for (name, rows) in [("stress", 4), ("voices", 2), ("frame_voices", 2)] {
         w.floats(&format!("{name}.weight"), &[rows, c], 0.0, 1.0);
     }
-    let norm = |w: &mut Writer, name: &str, width: usize| {
-        w.floats(&format!("{name}.weight"), &[width], 1.0, 0.3);
-        w.floats(&format!("{name}.bias"), &[width], 0.0, 0.3);
-    };
-    let matrix = |w: &mut Writer, name: &str, inputs: usize, outputs: usize| {
-        w.q4(&format!("{name}.weight"), &[outputs, inputs], (3.0 / inputs as f32).sqrt());
-        w.floats(&format!("{name}.bias"), &[outputs], 0.0, 0.1);
-    };
     for (name, layers) in ["encoder", "prosody_stack", "acoustic_stack"].iter().zip(s.layers) {
         for k in 0..layers {
             let at = format!("{name}.blocks.{k}");
-            norm(&mut w, &format!("{at}.norm1"), c);
-            matrix(&mut w, &format!("{at}.attention.qkv"), c, 3 * c);
-            matrix(&mut w, &format!("{at}.attention.out"), c, c);
-            norm(&mut w, &format!("{at}.norm2"), c);
+            w.norm(&format!("{at}.norm1"), c);
+            w.matrix(&format!("{at}.attention.qkv"), c, 3 * c);
+            w.matrix(&format!("{at}.attention.out"), c, c);
+            w.norm(&format!("{at}.norm2"), c);
             w.floats(&format!("{at}.depthwise.weight"), &[c, 7], 0.0, 0.6);
             w.floats(&format!("{at}.depthwise.bias"), &[c], 0.0, 0.1);
-            matrix(&mut w, &format!("{at}.expand"), c, s.feedforward);
-            matrix(&mut w, &format!("{at}.project"), s.feedforward, c);
+            w.matrix(&format!("{at}.expand"), c, s.feedforward);
+            w.matrix(&format!("{at}.project"), s.feedforward, c);
         }
-        norm(&mut w, &format!("{name}.norm"), c);
+        w.norm(&format!("{name}.norm"), c);
     }
-    matrix(&mut w, "duration.conv1", 3 * c, p);
-    norm(&mut w, "duration.norm1", p);
-    matrix(&mut w, "duration.conv2", 3 * p, p);
-    norm(&mut w, "duration.norm2", p);
+    w.matrix("duration.conv1", 3 * c, p);
+    w.norm("duration.norm1", p);
+    w.matrix("duration.conv2", 3 * p, p);
+    w.norm("duration.norm2", p);
     // 1 つの記号が 6 フレームくらいになるようにする
     w.floats("duration.out.weight", &[2, p], 0.0, 0.1);
     w.floats("duration.out.bias", &[2], 2.0, 0.0);
-    let small = |w: &mut Writer, name: &str, inputs: usize, outputs: usize, spread: f32| {
-        w.floats(&format!("{name}.weight"), &[outputs, inputs], 0.0, spread);
-        w.floats(&format!("{name}.bias"), &[outputs], 0.0, spread);
-    };
-    small(&mut w, "frame_position", 3, c, 1.0);
-    small(&mut w, "prosody_head", c, 3, 0.1);
-    small(&mut w, "prosody_projection", 3, c, 1.0);
-    small(&mut w, "vocoder.harmonic", c, 98, 0.05);
-    small(&mut w, "vocoder.noise", c, 36, 0.05);
+    w.small("frame_position", 3, c, 1.0);
+    w.small("prosody_head", c, 3, 1.0);
+    w.small("prosody_projection", 3, c, 1.0);
+    w.small("vocoder.harmonic", c, 98, 0.4);
+    w.small("vocoder.noise", c, 36, 0.4);
+    w.finish()
+}
+
+/// 英単語の辞書。
+pub const WORDS: &str = "chibi-yomi-words 2\ncool\tクール\n";
+
+/// 読みのモデル。読みはでたらめになる。
+pub fn yomi() -> Vec<u8> {
+    const D: usize = 32;
+    let chars = ["<unk>", "今", "日", "は", "雨", "で", "す", "。", "、", "?", "ア", "イ"];
+    let kana = ["", "ア", "イ", "ウ", "エ", "オ", "カ", "キョ", "コ", "シ", "ス", "ン", "ッ"];
+    let moras = ["<unk>", "ア", "イ", "ウ", "エ", "オ", "カ", "キョ", "コ", "シ", "ス", "ン"];
+    let mut w = Writer { random: 6, ..Default::default() };
+    w.str("general.architecture", "chibi-yomi");
+    w.u32("chibi.layout", 2);
+    w.str("chibi-yomi.layout", "ja-l1-1");
+    w.str("chibi-yomi.activation", "relu");
+    w.f32("chibi-yomi.layer_norm_eps", 1e-5);
+    let ints = [
+        ("d", D),
+        ("emb", D),
+        ("heads", 2),
+        ("k", 3),
+        ("ff", 64),
+        ("layers", 2),
+        ("slot_layers", 1),
+        ("accent_layers", 2),
+        ("accent_ff", 32),
+        ("max_chars", 24),
+        ("accent_max_moras", 72),
+    ];
+    for (name, value) in ints {
+        w.u32(&format!("chibi-yomi.{name}"), value);
+    }
+    w.strings("chibi-yomi.chars", &chars);
+    w.strings("chibi-yomi.tokens", &kana);
+    w.strings("chibi-yomi.moras", &moras);
+    w.strings("chibi-yomi.boundaries", &["", "/", "_"]);
+
+    let tables = [
+        ("embed.0", chars.len()),
+        ("embed.1", D),
+        ("pos", 24),
+        ("slot", 3),
+        ("accent.embed", moras.len()),
+        ("accent.pos", 72),
+    ];
+    for (name, rows) in tables {
+        w.q4(&format!("{name}.weight"), &[rows, D], 1.0);
+    }
+    for (name, layers, ff) in [("encoder", 2, 64), ("slot_encoder", 1, 64), ("accent.decoder", 2, 32)] {
+        for k in 0..layers {
+            let at = format!("{name}.layers.{k}");
+            let decoder = name == "accent.decoder";
+            for attention in ["self_attn", "multihead_attn"].iter().take(1 + usize::from(decoder)) {
+                w.q4(&format!("{at}.{attention}.in_proj_weight"), &[3 * D, D], 0.3);
+                w.floats(&format!("{at}.{attention}.in_proj_bias"), &[3 * D], 0.0, 0.1);
+                w.matrix(&format!("{at}.{attention}.out_proj"), D, D);
+            }
+            w.matrix(&format!("{at}.linear1"), D, ff);
+            w.matrix(&format!("{at}.linear2"), ff, D);
+            for norm in ["norm1", "norm2", "norm3"].iter().take(2 + usize::from(decoder)) {
+                w.norm(&format!("{at}.{norm}"), D);
+            }
+        }
+    }
+    w.matrix("expand", D, 3 * D);
+    w.norm("norm", D);
+    w.small("out", D, kana.len(), 1.0);
+    w.norm("accent.norm", D);
+    w.small("accent.fall", D, 2, 1.0);
+    w.small("accent.boundary", D, 3, 1.0);
+    w.small("accent.long", D, 2, 1.0);
     w.finish()
 }

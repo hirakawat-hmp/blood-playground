@@ -2,7 +2,7 @@
 
 mod common;
 
-use rust_chibi_tts::{Error, Model, Options, Overrides, Utterance};
+use rust_chibi_tts::{Error, Model, Options, Overrides, Reader, Utterance, speak};
 
 fn utterance(text: &str) -> Utterance {
     Utterance::parse(text).unwrap()
@@ -84,4 +84,37 @@ fn limits_are_errors() {
     assert_eq!(model.speak(&long, 0, &Options::default()).unwrap_err(), Error::TooLong);
     let frames = Overrides { durations: Some(vec![1, 3000, 1]), ..Default::default() };
     assert_eq!(model.speak_with(&u, 0, &Options::default(), frames).unwrap_err(), Error::TooLong);
+}
+
+fn numbers(line: &str) -> Vec<usize> {
+    line.split(' ').map(|n| n.parse().unwrap()).collect()
+}
+
+#[test]
+fn reads_like_chibi_runtime() {
+    let reader = Reader::new(&common::yomi(), common::WORDS).unwrap();
+    let mut count = 0;
+    for line in include_str!("fixtures/chibi-yomi.tsv").lines() {
+        let cells: Vec<&str> = line.split('\t').collect();
+        let read = reader.read(cells[0]).unwrap().unwrap();
+        assert_eq!(read.ids(), numbers(cells[1]), "{}", cells[0]);
+        assert_eq!(read.pitches(), numbers(cells[2]), "{}", cells[0]);
+        count += 1;
+    }
+    assert_eq!(count, 8);
+    assert_eq!(reader.read(" ").unwrap(), None);
+    // 半角カナなどは NFKC でそろえてから読む
+    assert_eq!(reader.read("ﾃﾞｽ").unwrap(), reader.read("デス").unwrap());
+    assert_eq!(reader.read(&"雨".repeat(25)).unwrap_err(), Error::TooLong);
+}
+
+/// 文ごとの音声がつながる。長すぎる文は分けて読む。
+#[test]
+fn speaks_every_sentence() {
+    let reader = Reader::new(&common::yomi(), common::WORDS).unwrap();
+    let model = Model::new(&common::model(&common::SMALL)).unwrap();
+    let length = |text: &str| speak(&reader, &model, text, 0, &Options::default()).unwrap().len();
+    let part = "今日は雨です、";
+    assert_eq!(length(&format!("雨?{}", part.repeat(4))), length("雨?") + 4 * length(part));
+    assert_eq!(length(""), 0);
 }

@@ -161,6 +161,20 @@ impl<'a> Gguf<'a> {
         })
     }
 
+    pub fn require(&self, key: &str, want: &str) -> Result<(), Error> {
+        let got = self.string(key)?;
+        if got == want { Ok(()) } else { Err(bad(format!("{key} が {got} です({want} のはず)"))) }
+    }
+
+    /// chibi-runtime 用に変換された、`name` のモデルのファイルか。
+    pub fn require_model(&self, name: &str) -> Result<(), Error> {
+        self.require("general.architecture", name)?;
+        match self.u32("chibi.layout")? {
+            2 => Ok(()),
+            layout => Err(bad(format!("レイアウト {layout} には対応していません(2 だけ)"))),
+        }
+    }
+
     /// 重みを 32 ビット小数に展開して返す。形が `shape` と違えばエラーにする。
     pub fn tensor(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>, Error> {
         let info = self.tensors.get(name).ok_or_else(|| bad(format!("{name} がありません")))?;

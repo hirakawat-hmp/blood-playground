@@ -37,6 +37,12 @@ pub struct LayerNorm {
 }
 
 impl LayerNorm {
+    pub fn of(&self, x: &[f32]) -> Vec<f32> {
+        let mut y = x.to_vec();
+        self.apply(&mut y);
+        y
+    }
+
     pub fn apply(&self, x: &mut [f32]) {
         let width = self.weight.len();
         for row in x.chunks_exact_mut(width) {
@@ -127,33 +133,83 @@ fn source_row(t: usize, tap: usize, taps: usize, rows: usize) -> Option<usize> {
     (t + tap).checked_sub(taps / 2).filter(|row| *row < rows)
 }
 
+pub struct Attention {
+    pub q: Linear,
+    /// k と v を並べて作る。
+    pub kv: Linear,
+    pub out: Linear,
+    pub heads: usize,
+}
+
+impl Attention {
+    /// `x` の各行から `memory` を見る。`rotary` があれば、q と k を行の位置に合わせて回転させる。
+    pub fn apply(&self, x: &[f32], memory: &[f32], rotary: Option<&[(f32, f32)]>) -> Vec<f32> {
+        // 一度に計算する行数。長い発話でも、行数の 2 乗のメモリを使わないようにする
+        const STRIP: usize = 48;
+        let channels = self.out.bias.len();
+        let width = channels / self.heads;
+        let (rows, count) = (x.len() / channels, memory.len() / channels);
+        let scale = 1.0 / (width as f32).sqrt();
+        let (q, kv) = (self.q.apply(x, rows), self.kv.apply(memory, count));
+        // 1 つの head の分を取り出す
+        let gather = |from: &[f32], stride: usize, first: usize, out: &mut [f32]| {
+            for (t, out) in out.chunks_exact_mut(width).enumerate() {
+                let from = &from[t * stride + first..][..width];
+                match rotary {
+                    Some(turns) => rotate(from, &turns[t * width / 2..][..width / 2], out),
+                    None => out.copy_from_slice(from),
+                }
+            }
+        };
+        let mut mixed = vec![0f32; rows * channels];
+        let (mut queries, mut keys) = (vec![0f32; rows * width], vec![0f32; count * width]);
+        let mut scores = vec![0f32; STRIP.min(rows) * count];
+        let mut strip = vec![0f32; STRIP.min(rows) * width];
+        for first in (0..channels).step_by(width) {
+            gather(&q, channels, first, &mut queries);
+            gather(&kv, 2 * channels, first, &mut keys);
+            let keys = Packed::new(width, count, |i, t| keys[t * width + i]);
+            let values = Packed::new(count, width, |t, i| kv[(2 * t + 1) * channels + first + i]);
+            for (s, queries) in queries.chunks(STRIP * width).enumerate() {
+                let rows = queries.len() / width;
+                let (scores, strip) = (&mut scores[..rows * count], &mut strip[..rows * width]);
+                keys.multiply(queries, scores);
+                for row in scores.chunks_exact_mut(count) {
+                    softmax(row, scale);
+                }
+                values.multiply(scores, strip);
+                for (r, row) in strip.chunks_exact(width).enumerate() {
+                    mixed[(s * STRIP + r) * channels + first..][..width].copy_from_slice(row);
+                }
+            }
+        }
+        self.out.apply(&mixed, rows)
+    }
+}
+
+/// 声のモデルのブロック。
 pub struct Block {
     pub norm1: LayerNorm,
-    pub qkv: Linear,
-    pub out: Linear,
+    pub attention: Attention,
     pub norm2: LayerNorm,
     pub depthwise: Depthwise,
     pub expand: Linear,
     pub project: Linear,
 }
 
-/// Transformer のブロックを重ねたもの。
+/// 声のモデルのブロックを重ねたもの。
 pub struct Stack {
-    pub heads: usize,
     pub blocks: Vec<Block>,
     pub norm: LayerNorm,
 }
 
 impl Stack {
-    pub fn apply(&self, mut x: Vec<f32>, rows: usize) -> Vec<f32> {
-        let channels = x.len() / rows;
-        let rotary = rotary_table(rows, channels / self.heads);
+    pub fn apply(&self, mut x: Vec<f32>, rows: usize, heads: usize) -> Vec<f32> {
+        let rotary = rotary_table(rows, x.len() / rows / heads);
         for block in &self.blocks {
-            let mut y = x.clone();
-            block.norm1.apply(&mut y);
-            add(&mut x, &self.attention(block, &y, rows, &rotary));
-            let mut y = x.clone();
-            block.norm2.apply(&mut y);
+            let y = block.norm1.of(&x);
+            add(&mut x, &block.attention.apply(&y, &y, Some(&rotary)));
+            let y = block.norm2.of(&x);
             let mut y = block.expand.apply(&block.depthwise.apply(&y, rows), rows);
             gelu_all(&mut y);
             add(&mut x, &block.project.apply(&y, rows));
@@ -161,42 +217,33 @@ impl Stack {
         self.norm.apply(&mut x);
         x
     }
+}
 
-    fn attention(&self, block: &Block, x: &[f32], rows: usize, rotary: &[(f32, f32)]) -> Vec<f32> {
-        // 一度に計算する行数。長い発話でも、行数の 2 乗のメモリを使わないようにする
-        const STRIP: usize = 48;
-        let channels = x.len() / rows;
-        let width = channels / self.heads;
-        let scale = 1.0 / (width as f32).sqrt();
-        let qkv = block.qkv.apply(x, rows);
-        let mut mixed = vec![0f32; rows * channels];
-        let (mut q, mut k) = (vec![0f32; rows * width], vec![0f32; rows * width]);
-        let mut scores = vec![0f32; STRIP.min(rows) * rows];
-        let mut strip = vec![0f32; STRIP.min(rows) * width];
-        for head in 0..self.heads {
-            let part = |t: usize, which: usize| &qkv[(3 * t + which) * channels + head * width..][..width];
-            for t in 0..rows {
-                let turns = &rotary[t * width / 2..][..width / 2];
-                rotate(part(t, 0), turns, &mut q[t * width..][..width]);
-                rotate(part(t, 1), turns, &mut k[t * width..][..width]);
-            }
-            let keys = Packed::new(width, rows, |i, t| k[t * width + i]);
-            let values = Packed::new(rows, width, |t, i| part(t, 2)[i]);
-            for (s, q) in q.chunks(STRIP * width).enumerate() {
-                let count = q.len() / width;
-                let (scores, strip) = (&mut scores[..count * rows], &mut strip[..count * width]);
-                keys.multiply(q, scores);
-                for row in scores.chunks_exact_mut(rows) {
-                    softmax(row, scale);
-                }
-                values.multiply(scores, strip);
-                for (r, row) in strip.chunks_exact(width).enumerate() {
-                    let at = (s * STRIP + r) * channels + head * width;
-                    mixed[at..at + width].copy_from_slice(row);
-                }
-            }
+/// 読みのモデルの層。PyTorch の TransformerEncoderLayer と TransformerDecoderLayer(どちらも norm_first、ReLU)。
+pub struct Layer {
+    pub norm1: LayerNorm,
+    pub attention: Attention,
+    /// 文字を見る attention。DecoderLayer だけにある。
+    pub cross: Option<(LayerNorm, Attention)>,
+    pub norm2: LayerNorm,
+    pub expand: Linear,
+    pub project: Linear,
+}
+
+impl Layer {
+    /// `memory` は `cross` が見る値。
+    pub fn apply(&self, x: &mut [f32], rows: usize, memory: &[f32]) {
+        let y = self.norm1.of(x);
+        add(x, &self.attention.apply(&y, &y, None));
+        if let Some((norm, cross)) = &self.cross {
+            let y = norm.of(x);
+            add(x, &cross.apply(&y, memory, None));
         }
-        block.out.apply(&mixed, rows)
+        let mut y = self.expand.apply(&self.norm2.of(x), rows);
+        for v in &mut y {
+            *v = v.max(0.0);
+        }
+        add(x, &self.project.apply(&y, rows));
     }
 }
 

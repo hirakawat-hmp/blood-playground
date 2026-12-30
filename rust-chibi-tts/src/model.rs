@@ -1,12 +1,11 @@
 //! モデル全体。読みから音の長さ、声の高さ、波形の順に決める。
 
-use crate::matrix::Packed;
+use crate::load::Loader;
 use crate::nn::{Block, Conv, Depthwise, LayerNorm, Linear, Stack, add, gelu_all};
 use crate::text::{BOS, EOS, SYMBOLS, VOWELS, id, is_phone};
 use crate::vocoder::{Noise, Vocoder, fade_edges};
 use crate::{Error, gguf::Gguf};
 
-const LAYOUT: u32 = 2;
 /// 記号の長さを決める畳み込みが見る行数。
 const TAPS: usize = 3;
 /// 1 つの記号に付けられるフレーム数の上限。
@@ -71,7 +70,7 @@ impl Config {
             max_tokens: int("max_tokens")?,
             max_frames: int("max_frames")?,
         };
-        // 本家の Config.__post_init__ と同じ条件。計算の途中で範囲外を読まないように、先に確かめる
+        // 計算の途中で範囲外を読んだり止まったりする値だけを、先に断る
         let filter = |fft: usize, hop: usize| {
             fft.is_power_of_two() && hop > 0 && fft == 4 * hop && c.hop.is_multiple_of(hop)
         };
@@ -94,25 +93,7 @@ impl Config {
     }
 }
 
-/// 読み込み中のファイルと、部品の作り方。
-struct Loader<'a>(&'a Gguf<'a>);
-
 impl Loader<'_> {
-    fn table(&self, name: &str, rows: usize, width: usize) -> Result<Vec<f32>, Error> {
-        self.0.tensor(&format!("{name}.weight"), &[rows, width])
-    }
-
-    fn linear(&self, name: &str, inputs: usize, outputs: usize) -> Result<Linear, Error> {
-        let weight = self.table(name, outputs, inputs)?;
-        let bias = self.0.tensor(&format!("{name}.bias"), &[outputs])?;
-        Ok(Linear { weight: Packed::new(inputs, outputs, |i, o| weight[o * inputs + i]), bias })
-    }
-
-    fn norm(&self, name: &str, width: usize) -> Result<LayerNorm, Error> {
-        let tensor = |part: &str| self.0.tensor(&format!("{name}.{part}"), &[width]);
-        Ok(LayerNorm { weight: tensor("weight")?, bias: tensor("bias")? })
-    }
-
     fn conv(&self, name: &str, inputs: usize, outputs: usize) -> Result<Conv, Error> {
         Ok(Conv { linear: self.linear(name, TAPS * inputs, outputs)?, taps: TAPS })
     }
@@ -132,8 +113,11 @@ impl Loader<'_> {
             let at = format!("{name}.blocks.{k}");
             Ok(Block {
                 norm1: self.norm(&format!("{at}.norm1"), width)?,
-                qkv: self.linear(&format!("{at}.attention.qkv"), width, 3 * width)?,
-                out: self.linear(&format!("{at}.attention.out"), width, width)?,
+                attention: self.attention(
+                    ["qkv.weight", "qkv.bias", "out"].map(|part| format!("{at}.attention.{part}")),
+                    width,
+                    c.heads,
+                )?,
                 norm2: self.norm(&format!("{at}.norm2"), width)?,
                 depthwise: self.depthwise(&format!("{at}.depthwise"), width, c.kernel)?,
                 expand: self.linear(&format!("{at}.expand"), width, c.feedforward)?,
@@ -141,7 +125,6 @@ impl Loader<'_> {
             })
         };
         Ok(Stack {
-            heads: c.heads,
             blocks: (0..layers).map(block).collect::<Result<_, _>>()?,
             norm: self.norm(&format!("{name}.norm"), width)?,
         })
@@ -249,17 +232,9 @@ impl Model {
     /// chibi-runtime 用に公開されている GGUF ファイル(レイアウト 2)の中身から作る。
     pub fn new(file: &[u8]) -> Result<Self, Error> {
         let g = Gguf::read(file)?;
-        let same = |key: &str, want: &str| match g.string(key)? {
-            got if got == want => Ok(()),
-            got => Err(Error::Model(format!("{key} が {got} です({want} のはず)"))),
-        };
-        same("general.architecture", "chibi-tts")?;
-        let layout = g.u32("chibi.layout")?;
-        if layout != LAYOUT {
-            return Err(Error::Model(format!("レイアウト {layout} には対応していません({LAYOUT} だけ)")));
-        }
-        same("chibi-tts.input.layout", "ja-l1-1")?;
-        same("chibi-tts.input.devoice", "devoice-v2")?;
+        g.require_model("chibi-tts")?;
+        g.require("chibi-tts.input.layout", "ja-l1-1")?;
+        g.require("chibi-tts.input.devoice", "devoice-v2")?;
         if g.strings("chibi-tts.input.symbols")? != SYMBOLS {
             return Err(Error::Model("読みの記号の並びが違います".into()));
         }
@@ -332,7 +307,9 @@ impl Model {
             || !options.pitch_shift.is_finite()
             || !(0.0..=3.0).contains(&options.pitch_range)
         {
-            return Err(Error::Input("速さは 0.25 から 4、抑揚は 0 から 3 で指定してください".into()));
+            return Err(Error::Input(
+                "速さは 0.25 から 4、抑揚は 0 から 3、高さに足す値は有限の数で指定してください".into(),
+            ));
         }
         if ids.len() > c.max_tokens {
             return Err(Error::TooLong);
@@ -354,7 +331,7 @@ impl Model {
 
         let owners: Vec<usize> =
             durations.iter().enumerate().flat_map(|(t, count)| std::iter::repeat_n(t, *count)).collect();
-        let melody = self.prosody.apply(self.expand(&hidden, &durations, &owners, voice), frames);
+        let melody = self.prosody.apply(self.expand(&hidden, &durations, &owners, voice), frames, c.heads);
         let mut prosody = self.prosody_head.apply(&melody, frames);
         for (p, owner) in prosody.as_chunks_mut::<3>().0.iter_mut().zip(&owners) {
             if VOWELS.contains(&SYMBOLS[ids[*owner]]) {
@@ -371,7 +348,7 @@ impl Model {
             .collect();
         let mut x = self.prosody_projection.apply(&condition, frames);
         add(&mut x, &melody);
-        let acoustic = self.acoustic.apply(x, frames);
+        let acoustic = self.acoustic.apply(x, frames, c.heads);
 
         let hz =
             |p: &[f32; 3]| (c.pitch_reference * (p[0] + options.pitch_shift).exp()).clamp(c.f0_min, c.f0_max);
@@ -393,7 +370,7 @@ impl Model {
             add(&mut x[start..], &self.pitches[pitch * width..][..width]);
             add(&mut x[start..], &self.voices[voice * width..][..width]);
         }
-        self.encoder.apply(x, utterance.ids.len())
+        self.encoder.apply(x, utterance.ids.len(), self.config.heads)
     }
 
     /// 記号の特徴をフレーム数だけ繰り返し、記号の中での位置を足す。`owners` は各フレームの記号。
@@ -464,4 +441,14 @@ impl Utterance {
     pub fn pitches(&self) -> &[usize] {
         &self.pitches
     }
+}
+
+#[test]
+fn pauses_can_be_dropped_and_lengths_are_limited() {
+    let ids = ["a", "<sp>", "<sp>", "a", "a", "a"].map(|s| id(s).unwrap());
+    let log = |frames: f32| frames.ln_1p();
+    let predicted = [log(4.0), -1.0, log(4.0), -1.0, log(4.0), 1.0, 9.0, 1.0, log(5.0), 1.0, -1.0, 1.0];
+    assert_eq!(frame_counts(&predicted, &ids, 1.0), [4, 0, 4, 400, 5, 1]);
+    // 半分は偶数に丸める
+    assert_eq!(frame_counts(&predicted, &ids, 2.0), [2, 0, 2, 200, 2, 1]);
 }
