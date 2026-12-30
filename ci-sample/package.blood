@@ -1,5 +1,0 @@
-Package {
-    name: "ci_sample"
-    version: "0.1.0"
-    entry: "ci_sample.main"
-}
