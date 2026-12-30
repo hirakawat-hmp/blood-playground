@@ -73,23 +73,29 @@ pub fn speak(
     durations: Option<ChangeTiming>,
 ) -> Result<Spoken, Error> {
     let read_all = |sentences: &[String]| -> Result<Vec<(String, Utterance)>, Error> {
-        let pieces = parallel::map(threads, sentences, |_, sentence| read_pieces(model, sentence, &read));
+        let pieces =
+            parallel::map(threads, sentences, String::len, |_, sentence| read_pieces(model, sentence, &read));
         Ok(pieces.into_iter().collect::<Result<Vec<_>, _>>()?.concat())
     };
     let mut utterances = read_all(&sentences(text))?;
     let mut audio: Vec<Vec<f32>> = Vec::new();
     while audio.len() < utterances.len() {
         let first = audio.len();
-        let results = parallel::map(threads, &utterances[first..], |i, (sentence, utterance)| {
-            let seed = options.seed.wrapping_add((first + i) as u32);
-            let mut change = |symbols: &[&'static str], frames: &mut [usize]| {
-                if let Some(durations) = durations {
-                    durations(sentence, symbols, frames);
-                }
-            };
-            let overrides = Overrides { durations: Some(&mut change), ..Default::default() };
-            Ok(model.speak_with(utterance, voice, &Options { seed, ..options.clone() }, overrides)?.audio)
-        });
+        let results = parallel::map(
+            threads,
+            &utterances[first..],
+            |(_, u)| u.ids().len(),
+            |i, (sentence, utterance)| {
+                let seed = options.seed.wrapping_add((first + i) as u32);
+                let mut change = |symbols: &[&'static str], frames: &mut [usize]| {
+                    if let Some(durations) = durations {
+                        durations(sentence, symbols, frames);
+                    }
+                };
+                let overrides = Overrides { durations: Some(&mut change), ..Default::default() };
+                Ok(model.speak_with(utterance, voice, &Options { seed, ..options.clone() }, overrides)?.audio)
+            },
+        );
         for result in results {
             let at = audio.len();
             match result {
