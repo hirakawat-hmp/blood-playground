@@ -53,12 +53,30 @@ priv fn Speaker.pieces(s: Speaker, sentence: str, given: Words) -> Vec<Utterance
 /// 文章を文に分けて読み、合成する単位にする。文ごとに並列で読む
 pub fn Speaker.plan(s: Speaker, text: str, given: Words) -> Vec<Utterance> needs { std.tasks.Tasks } fails { BadInput } {
     let sentences = s.reader.sentences(finished(text))
-    let read = std.tasks.par_map_dynamic(sentences, 1, |sentence| s.attempt(sentence, given))
+    let order = longest_first([t.len() for t in sentences])
+    let read = in_order(order, std.tasks.par_map_dynamic(order, 1, |i| s.attempt(sentences[i], given)))
     let out: Vec<Utterance> = []
     for r in move read {
         let units = r?
         for u in move units { out.push(move u) }
     }
+    out
+}
+
+/// 並列で処理する順番。最後に長いものが残ると、その間ほかの CPU が空くので、長いものから始める
+priv fn longest_first(lengths: [u64]) -> Vec<u64> {
+    let order = [i for i in 0..lengths.len()]
+    order.sort_by(|a, b| lengths[b].cmp(lengths[a]))
+    order
+}
+
+/// order の順に作った values を、もとの番号の順に戻す
+priv fn in_order<T>(order: [u64], move values: Vec<T>) -> Vec<T> {
+    let numbered: Vec<(u64, T)> = []
+    for v in move values { numbered.push((order[numbered.len()], move v)) }
+    numbered.sort_by(|a, b| a.0.cmp(b.0))
+    let out: Vec<T> = []
+    for (_, v) in move numbered { out.push(move v) }
     out
 }
 
@@ -74,9 +92,8 @@ pub fn Speaker.speak(s: Speaker, text: str, o: Options, given: Words) -> Vec<Spo
     // 音声が長くなりすぎた単位は分ける。分けると後ろの番号と種がずれるので、最初に分けた所から後ろを作り直す
     while done.len() < units.len() {
         let from = done.len()
-        let made = std.tasks.for_n_bounded(units.len() - from, std.num.clamp(std.tasks.Tasks.width(), 1, 64), |k| {
-            s.model.say(units[from + k], from + k, o)
-        })
+        let order = longest_first([u.tokens.ids.len() for u in units[from..]])
+        let made = in_order(order, std.tasks.par_map_dynamic(order, 1, |i| s.model.say(units[from + i], from + i, o)))
         let next: Vec<Utterance> = []
         let whole = true
         let k = from
@@ -115,4 +132,10 @@ priv fn Model.say(m: Model, u: Utterance, index: u64, o: Options) -> Result<Spok
         TooLong {} => .Err(.Long)
         BadInput { why } => .Err(.Bad(why))
     }
+}
+
+test "longer work comes first and results go back in order" {
+    let order = longest_first([3u64, 9u64, 1u64, 9u64, 5u64])
+    assert order == [1u64, 3u64, 4u64, 0u64, 2u64]
+    assert in_order(order, [i * 10 for i in order]) == [0u64, 10u64, 20u64, 30u64, 40u64]
 }
