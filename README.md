@@ -40,6 +40,8 @@ blood run
 
 `package.blood`、`main.blood`、`.gitignore` などは `blood new` が作る。文法は `blood guide`、標準ライブラリは `blood guide std` で見られる。
 
+PR を作ると、変更したプロトタイプだけが CI で確かめられる。手元では `mise run test:changed` で同じことができる。進め方は [運用ルール](CONTRIBUTING.md) を参照。
+
 ## ディレクトリごとに版やツールを変える
 
 そのディレクトリに `mise.toml` を置く。ルートの設定を引き継ぎ、書いたツールだけが上書きされる。
@@ -57,7 +59,7 @@ Blood は 1.0 まで互換性がないので、ルートの版を上げると既
 
 [blood-update](.github/workflows/blood-update.yml) が毎朝 7 時ごろ(日本時間)に新版を確認し、あればルートの `mise.toml` を更新する PR を作る。出て 24 時間たった版だけが対象。
 
-- 全プロトタイプのテスト結果が、`blood-test` として PR に付く。手元では `mise run test` で同じテストを動かせる。
+- 全プロトタイプのテストとビルドの結果が、`blood-test` として PR に付く。手元では `mise run test` で同じテストを動かせる。
 - PR をためても 1 本のまま、最新版に置き換わる。取り込みたいときにマージする。
 - 自前の `mise.toml` で Blood の版を固定したディレクトリは、更新されない。
 

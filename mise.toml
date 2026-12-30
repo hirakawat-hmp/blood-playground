@@ -5,21 +5,72 @@ min_version = "2026.12.17"
 # Blood は 1.0 まで互換性がないので、latest にせず版を固定する
 blood = "0.0.27"
 
-# 全プロトタイプのテスト。1 つ失敗しても残りを続ける
+# 引数にディレクトリを渡すと、その配下のパッケージだけを対象にする。1 つ失敗しても残りを続ける
 [tasks.test]
-description = "全プロトタイプで blood check と blood test を動かす"
+description = "check、test、build を動かす(引数なしなら全プロトタイプ)"
 run = '''
 #!/usr/bin/env bash
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+
+verify() {
+  mise exec -- blood check || return 1
+
+  # テストが 1 つもないと blood test は失敗扱いになるので、それだけは通す
+  if ! mise exec -- blood test 2>&1 | tee "$out/test.log"; then
+    grep -q 'refused *: no matching tests' "$out/test.log" || return 1
+  fi
+
+  # entry がないパッケージ(ライブラリ)に、作る実行ファイルはない
+  if grep -qE '^[^/]*entry:' package.blood; then
+    mise exec -- blood build -o "$out/bin" || return 1
+  fi
+}
+
+set -o pipefail
 failed=
 while IFS= read -r package; do
   dir=$(dirname "$package")
   echo "== $dir"
-  (cd "$dir" && mise exec -- blood check && mise exec -- blood test) || failed="$failed $dir"
-done < <(git ls-files '*package.blood')
+  (cd "$dir" && verify) || failed="$failed $dir"
+done < <(git -c core.quotepath=off ls-files -- "$@" | grep -E '(^|/)package\.blood$')
 if [ -n "$failed" ]; then
   echo "失敗:$failed" >&2
   exit 1
 fi
+'''
+
+# CI と同じ判定を手元でも使えるように、ワークフローではなくここに書く
+[tasks."test:changed"]
+description = "main から変更があったプロトタイプだけで test を動かす(引数で比較元を変えられる)"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+base=${1:-origin/main}
+if ! git rev-parse --quiet --verify "$base^{commit}" >/dev/null; then
+  echo "比較元 $base が見つからないので、全プロトタイプを対象にします"
+  exec mise run test
+fi
+
+files=$(git -c core.quotepath=off diff --name-only --no-renames --merge-base "$base")
+if grep -qxE 'mise\.toml|\.github/workflows/ci\.yml' <<<"$files"; then
+  echo "共通の設定が変わったので、全プロトタイプを対象にします"
+  exec mise run test
+fi
+
+dirs=()
+while IFS= read -r dir; do
+  if [ -n "$(git ls-files -- "$dir/package.blood" "$dir/*/package.blood")" ]; then
+    dirs+=("$dir")
+  fi
+done < <(sed -n 's|/.*||p' <<<"$files" | sort -u)
+
+if [ -z "${dirs[*]-}" ]; then
+  echo "変更されたプロトタイプはありません"
+  exit 0
+fi
+echo "対象: ${dirs[*]}"
+exec mise run test "${dirs[@]}"
 '''
 
 # .github/workflows/blood-update.yml が毎日使う。更新するのはこのファイルの版だけ

@@ -1,0 +1,30 @@
+# 変更があったプロトタイプだけを check、test、build する。
+# 対象の選び方は mise.toml の test:changed にある。
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # 比較元のコミットまで要る
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+      - env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: mise run test:changed "$BASE"
