@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use crate::text::{BOS, EOS, VOWELS};
+use unicode_normalization::UnicodeNormalization;
+
+use crate::text::{BOS, EOS, SP, VOWELS};
 use crate::{Error, Utterance};
 
 const KANA: &str = "\
@@ -48,13 +50,8 @@ pub fn split_moras(kana: &str) -> Vec<&str> {
     moras
 }
 
-/// カナだけで、ー の前には必ず伸ばせる音があるか。
-pub fn is_readable(kana: &str) -> bool {
-    !kana.is_empty() && spoken_moras(&split_moras(kana)).is_some()
-}
-
 /// アクセント句 1 つ分の音素。ー は前の母音(ンー はン)を繰り返す。
-fn spoken_moras(moras: &[&str]) -> Option<Vec<Vec<&'static str>>> {
+pub fn spoken_moras(moras: &[&str]) -> Option<Vec<Vec<&'static str>>> {
     let mut spoken: Vec<Vec<&'static str>> = Vec::new();
     for mora in moras {
         let mora = if *mora != "ー" {
@@ -80,10 +77,10 @@ pub struct Accent {
     pub long: bool,
 }
 
-/// 拍とその答えを、声のモデルの読みにする。読める音がなければ `None`。
+/// 拍とその答えを、声のモデルの記号と高さにする。読める音がなければ `None`。
 ///
 /// `text` は読んだ文で、最後の記号から文末の種類を決める。
-pub fn utterance(text: &str, moras: &[&str], accents: &[Accent]) -> Result<Option<Utterance>, Error> {
+pub fn layer1(text: &str, moras: &[&str], accents: &[Accent]) -> Option<(Vec<&'static str>, Vec<usize>)> {
     assert_eq!(moras.len(), accents.len());
     let (mut symbols, mut pitches) = (vec![BOS], vec![0]);
     let mut previous_vowel = None;
@@ -92,7 +89,7 @@ pub fn utterance(text: &str, moras: &[&str], accents: &[Accent]) -> Result<Optio
         let phrase = accents[first..].iter().position(|a| a.boundary.is_some());
         let end = phrase.map_or(moras.len(), |at| first + at + 1);
         let accents = &accents[first..end];
-        let Some(spoken) = spoken_moras(&moras[first..end]) else { return Ok(None) };
+        let spoken = spoken_moras(&moras[first..end])?;
         let nucleus = accents.iter().position(|a| a.fall);
         for (j, (mut mora, accent)) in spoken.into_iter().zip(accents).enumerate() {
             let lengthened = match (previous_vowel, mora.as_slice()) {
@@ -122,7 +119,7 @@ pub fn utterance(text: &str, moras: &[&str], accents: &[Accent]) -> Result<Optio
         first = end;
     }
     if symbols.len() == 1 {
-        return Ok(None);
+        return None;
     }
     let ending = text.trim_end().rsplit(|c: char| c.is_alphanumeric() || c == '_').next().unwrap_or_default();
     let mark = ["?", "!"].into_iter().find(|mark| ending.contains(mark));
@@ -130,42 +127,116 @@ pub fn utterance(text: &str, moras: &[&str], accents: &[Accent]) -> Result<Optio
     symbols.extend(mark);
     symbols.push(EOS);
     pitches.resize(symbols.len(), 0);
-    Utterance::new(&symbols, &pitches).map(Some)
+    Some((symbols, pitches))
+}
+
+/// 1 文の読み。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reading {
+    /// 読んだ文。英単語と単位はカナになっている。
+    pub text: String,
+    /// 印の付いた読み。`'` の前の拍のあとで声が下がり、`/` はアクセント句の境目、`_` は間。
+    pub tokens: String,
+    /// 印のない読み。
+    pub kana: String,
+    /// 拍ごとに、前の母音を伸ばした音として読むか。
+    pub long: Vec<bool>,
+    /// 声のモデルに渡す記号。無声化する前のもの。
+    pub symbols: Vec<&'static str>,
+    /// 記号ごとの声の高さ。
+    pub pitches: Vec<usize>,
+}
+
+impl Reading {
+    /// 読める音がなければ `None`。
+    pub(crate) fn new(text: String, moras: &[&str], accents: &[Accent]) -> Option<Self> {
+        let (symbols, pitches) = layer1(&text, moras, accents)?;
+        let mut tokens = String::new();
+        for (j, (mora, accent)) in moras.iter().zip(accents).enumerate() {
+            tokens.push_str(mora);
+            tokens.push_str(if accent.fall { "'" } else { "" });
+            if let Some(boundary) = accent.boundary.filter(|_| j + 1 < moras.len()) {
+                tokens.push_str(if boundary == SP { "/" } else { boundary });
+            }
+        }
+        let long = accents.iter().map(|a| a.long).collect();
+        Some(Reading { text, tokens, kana: moras.concat(), long, symbols, pitches })
+    }
+
+    /// `ハ'シヲ/モ'ッテ_ハシ'ヲ/ワタル` のように、カナと印で書いた読みから作る。ひらがなでもよい。
+    ///
+    /// `'` がない句は平板になる。`long` は拍ごとに伸ばすかどうかで、空ならどれも伸ばさない。
+    /// 文末の種類(。？！)は `text` の最後の記号で決める。
+    ///
+    /// ```
+    /// use rust_chibi_tts::{Reading, Utterance};
+    ///
+    /// let reading = Reading::from_kana("コンニチワ", &[], "こんにちは。")?;
+    /// assert_eq!(reading.utterance(), Utterance::parse("ko1 N2 ni2 chi2 wa2 _")?);
+    /// # Ok::<(), rust_chibi_tts::Error>(())
+    /// ```
+    pub fn from_kana(reading: &str, long: &[bool], text: &str) -> Result<Self, Error> {
+        let katakana = |c| match c {
+            'ぁ'..='ゖ' => char::from_u32(c as u32 + 0x60).expect("カタカナの範囲"),
+            _ => c,
+        };
+        let reading: String = reading.chars().map(katakana).collect();
+        let (mut kana, mut accents) = (String::new(), Vec::<Accent>::new());
+        for phrase in reading.split_inclusive(['/', '_']) {
+            let body = phrase.trim_end_matches(['/', '_']);
+            let plain = body.replace('\'', "");
+            if plain.is_empty() {
+                continue;
+            }
+            let first = accents.len();
+            let none = Accent { fall: false, boundary: None, long: false };
+            accents.resize(first + split_moras(&plain).len(), none);
+            for (at, _) in body.match_indices('\'') {
+                let before = split_moras(&body[..at].replace('\'', "")).len();
+                // 先頭の ' は、下がらない印
+                if before > 0 {
+                    accents[first + before - 1].fall = true;
+                }
+            }
+            let boundary =
+                if phrase.ends_with('/') { Some(SP) } else { phrase.ends_with('_').then_some("_") };
+            accents.last_mut().expect("1 拍はある").boundary = boundary;
+            kana.push_str(&plain);
+        }
+        let moras = split_moras(&kana);
+        if moras.len() != accents.len() || !(long.is_empty() || long.len() == moras.len()) {
+            return Err(Error::Input(format!("{reading} の拍の数が合いません")));
+        }
+        for (accent, long) in accents.iter_mut().zip(long) {
+            accent.long = *long;
+        }
+        Reading::new(text.trim().nfkc().collect(), &moras, &accents)
+            .ok_or_else(|| Error::Input(format!("{reading} はカナの読みとして読めません")))
+    }
+
+    /// 声のモデルに渡す形にする。
+    pub fn utterance(&self) -> Utterance {
+        Utterance::new(&self.symbols, &self.pitches).expect("カナの表には、読みに使える記号だけがある")
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text::SP;
 
-    /// `コ/ン'ニチワ_` のように印を付けた読み。`:` の付いた拍は伸ばす。
-    fn read(text: &str, marked: &str) -> Option<Utterance> {
-        let kana: String = marked.chars().filter(|c| !"'/_:".contains(*c)).collect();
-        let moras = split_moras(&kana);
-        let mut rest = marked;
-        let accents: Vec<Accent> = moras
-            .iter()
-            .map(|mora| {
-                rest = rest.strip_prefix(mora).unwrap();
-                let mut take = |mark: char| {
-                    let found = rest.strip_prefix(mark);
-                    rest = found.unwrap_or(rest);
-                    found.is_some()
-                };
-                let (long, fall) = (take(':'), take('\''));
-                let boundary = match (take('/'), take('_')) {
-                    (true, _) => Some(SP),
-                    (_, true) => Some("_"),
-                    _ => None,
-                };
-                Accent { fall, boundary, long }
-            })
-            .collect();
-        utterance(text, &moras, &accents).unwrap()
-    }
-
+    /// `:` の付いた拍は伸ばす。
     fn assert_reads(text: &str, marked: &str, want: &str) {
-        assert_eq!(read(text, marked), Some(Utterance::parse(want).unwrap()), "{marked}");
+        let plain = marked.replace(':', "");
+        let moras = marked.replace(['\'', '/', '_'], "");
+        let long: Vec<bool> = split_moras(&moras)
+            .iter()
+            .enumerate()
+            .filter(|(_, mora)| **mora != ":")
+            .map(|(j, _)| split_moras(&moras).get(j + 1) == Some(&":"))
+            .collect();
+        let reading = Reading::from_kana(&plain, &long, text).unwrap();
+        assert_eq!(reading.utterance(), Utterance::parse(want).unwrap(), "{marked}");
+        assert_eq!(reading.tokens, plain);
     }
 
     #[test]
@@ -199,9 +270,13 @@ mod tests {
     }
 
     #[test]
-    fn nothing_to_read() {
-        assert_eq!(read("…", ""), None);
-        assert_eq!(read("ー", "ー"), None);
-        assert!(!is_readable("") && !is_readable("ーア") && !is_readable("あ") && is_readable("アー"));
+    fn marks_and_hiragana() {
+        let read = |kana| Reading::from_kana(kana, &[], "").unwrap().utterance();
+        assert_eq!(read("は'しを/わたる_"), read("ハ'シヲ/ワタル"));
+        assert_eq!(read("'サクラ"), read("サクラ"));
+        for wrong in ["", "'", "ー", "漢字", "ア/ー"] {
+            assert!(Reading::from_kana(wrong, &[], "").is_err(), "{wrong}");
+        }
+        assert!(Reading::from_kana("アイ", &[true], "").is_err());
     }
 }

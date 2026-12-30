@@ -38,7 +38,7 @@ fn main() {
             speed: number("speed"),
             pitch_shift: number("pitch_shift"),
             pitch_range: number("pitch_range"),
-            seed: 0,
+            ..Default::default()
         };
         let overrides = Overrides {
             noise: Some(floats("noise.npy")),

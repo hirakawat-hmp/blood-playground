@@ -186,19 +186,24 @@ pub struct Options {
     pub pitch_range: f32,
     /// 雑音を決める数。同じ値なら同じ音声になる。
     pub seed: u32,
+    /// 位相を揺らす幅(ラジアン)。`None` なら、モデルが声ごとに持つ値を使う。
+    pub phase_noise: Option<f32>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { speed: 1.0, pitch_shift: 0.0, pitch_range: 1.0, seed: 0 }
+        Options { speed: 1.0, pitch_shift: 0.0, pitch_range: 1.0, seed: 0, phase_noise: None }
     }
 }
 
-/// ほかの実装と数値を比べるときに、途中の値を差し替えるもの。
-#[derive(Clone, Debug, Default)]
-pub struct Overrides {
-    /// 記号ごとのフレーム数。
-    pub durations: Option<Vec<usize>>,
+/// モデルが決めた、記号ごとのフレーム数を書き換える関数。1 つ目は [`Utterance::symbols`] と同じ記号。
+/// 0 にした記号は鳴らさない。1 フレームの長さは [`Model::frame_ms`]。
+pub type ChangeFrames<'a> = &'a mut dyn FnMut(&[&'static str], &mut [usize]);
+
+/// 途中の値を差し替えるもの。音ごとの長さを変えるときや、ほかの実装と数値を比べるときに使う。
+#[derive(Default)]
+pub struct Overrides<'a> {
+    pub durations: Option<ChangeFrames<'a>>,
     /// 雑音のもとになる乱数。1 サンプルに 1 つ。
     pub noise: Option<Vec<f32>>,
     /// 位相を揺らす乱数。[2 × フレーム + 3 + 2 × phase_noise_smooth, synth_fft / 2 + 1]。
@@ -285,6 +290,16 @@ impl Model {
         self.config.sample_rate as u32
     }
 
+    /// 1 フレームの長さ(ミリ秒)。
+    pub fn frame_ms(&self) -> f32 {
+        1000.0 * self.config.hop as f32 / self.config.sample_rate
+    }
+
+    /// 1 回で読める記号の数。
+    pub fn max_tokens(&self) -> usize {
+        self.config.max_tokens
+    }
+
     /// 1 回分の読みから音声を作る。
     pub fn speak(&self, utterance: &Utterance, voice: usize, options: &Options) -> Result<Speech, Error> {
         self.speak_with(utterance, voice, options, Overrides::default())
@@ -296,7 +311,7 @@ impl Model {
         utterance: &Utterance,
         voice: usize,
         options: &Options,
-        overrides: Overrides,
+        overrides: Overrides<'_>,
     ) -> Result<Speech, Error> {
         let c = &self.config;
         let ids = &utterance.ids;
@@ -306,9 +321,10 @@ impl Model {
         if !(0.25..=4.0).contains(&options.speed)
             || !options.pitch_shift.is_finite()
             || !(0.0..=3.0).contains(&options.pitch_range)
+            || !options.phase_noise.is_none_or(|depth| depth.is_finite() && depth >= 0.0)
         {
             return Err(Error::Input(
-                "速さは 0.25 から 4、抑揚は 0 から 3、高さに足す値は有限の数で指定してください".into(),
+                "速さは 0.25 から 4、抑揚は 0 から 3、高さに足す値は有限の数、位相の揺れは 0 以上で指定してください".into(),
             ));
         }
         if ids.len() > c.max_tokens {
@@ -317,9 +333,9 @@ impl Model {
 
         let hidden = self.encode(utterance, voice);
         let predicted = self.durations.apply(&hidden, ids.len());
-        let durations = overrides.durations.unwrap_or_else(|| frame_counts(&predicted, ids, options.speed));
-        if durations.len() != ids.len() {
-            return Err(Error::Input("フレーム数は、記号と同じ数だけ指定してください".into()));
+        let mut durations = frame_counts(&predicted, ids, options.speed);
+        if let Some(change) = overrides.durations {
+            change(&utterance.symbols(), &mut durations);
         }
         let frames = durations.iter().fold(0usize, |sum, d| sum.saturating_add(*d));
         if frames > c.max_frames {
@@ -353,10 +369,11 @@ impl Model {
         let hz =
             |p: &[f32; 3]| (c.pitch_reference * (p[0] + options.pitch_shift).exp()).clamp(c.f0_min, c.f0_max);
         let f0: Vec<f32> = prosody.as_chunks::<3>().0.iter().map(hz).collect();
-        let mut noise = Noise::new(c, voice, frames, options.seed);
+        let depth = options.phase_noise.unwrap_or(c.phase_noise[voice]);
+        let mut noise = Noise::new(c, depth, frames, options.seed);
         replace(&mut noise.breath, overrides.noise)?;
         replace(&mut noise.phase, overrides.phase_noise)?;
-        let mut audio = self.vocoder.apply(c, &acoustic, &f0, voice, &noise);
+        let mut audio = self.vocoder.apply(c, &acoustic, &f0, depth, &noise);
         fade_edges(&mut audio, durations[0] * c.hop, durations[ids.len() - 1] * c.hop);
         Ok(Speech { audio, stages: Stages { hidden, predicted, durations, prosody, f0, acoustic } })
     }
@@ -430,6 +447,11 @@ impl Utterance {
     pub(crate) fn from_symbols(symbols: &[&str], pitches: Vec<usize>) -> Self {
         let ids = symbols.iter().map(|s| id(s).expect("記号は確かめてある")).collect();
         Utterance { ids, pitches }
+    }
+
+    /// 無声化したあとの記号。無声化した母音は大文字になる。
+    pub fn symbols(&self) -> Vec<&'static str> {
+        self.ids.iter().map(|id| SYMBOLS[*id]).collect()
     }
 
     /// 記号の番号。無声化したあとのもの。

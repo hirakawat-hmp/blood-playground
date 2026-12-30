@@ -124,8 +124,8 @@ pub struct Noise {
 }
 
 impl Noise {
-    pub fn new(c: &Config, voice: usize, frames: usize, seed: u32) -> Self {
-        let phase = if c.phase_noise[voice] > 0.0 { phase_len(c, frames) } else { 0 };
+    pub fn new(c: &Config, depth: f32, frames: usize, seed: u32) -> Self {
+        let phase = if depth > 0.0 { phase_len(c, frames) } else { 0 };
         Noise { breath: gaussian(frames * c.hop, seed), phase: gaussian(phase, seed.wrapping_add(104_729)) }
     }
 }
@@ -141,8 +141,8 @@ impl Vocoder {
         Vocoder { harmonic, noise, harmonic_filter, noise_filter: Filter::new(c.noise_fft, c.noise_hop) }
     }
 
-    /// `hidden` は [フレーム, 幅]、`f0` はフレームごとの声の高さ(Hz)。
-    pub fn apply(&self, c: &Config, hidden: &[f32], f0: &[f32], voice: usize, noise: &Noise) -> Vec<f32> {
+    /// `hidden` は [フレーム, 幅]、`f0` はフレームごとの声の高さ(Hz)、`depth` は位相を揺らす幅。
+    pub fn apply(&self, c: &Config, hidden: &[f32], f0: &[f32], depth: f32, noise: &Noise) -> Vec<f32> {
         let frames = f0.len();
         assert!(noise.breath.len() == frames * c.hop);
         let lifter = |i: usize| if i == 0 { 2.0 } else { 1.0 / (1.0 + i as f32 / 4.0) };
@@ -156,7 +156,7 @@ impl Vocoder {
             Vec::new()
         } else {
             assert!(noise.phase.len() == phase_len(c, frames));
-            phase_field(c, &noise.phase, c.phase_noise[voice])
+            phase_field(c, &noise.phase, depth)
         };
         let pulses = pulse_train(f0, c.sample_rate, c.hop, c.harmonic_limit);
         let mut wave = self.harmonic_filter.apply(

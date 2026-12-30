@@ -5,18 +5,19 @@
 use std::fs;
 use std::time::Instant;
 
-use rust_chibi_tts::{Model, Options, Reader};
+use rust_chibi_tts::{Model, Options, Reader, Words};
 
 fn main() {
     let folder = std::env::args().nth(1).expect("data フォルダを指定してください");
     let read = |name: &str| fs::read(format!("{folder}/{name}")).unwrap_or_else(|e| panic!("{name}: {e}"));
     let text = |name: &str| String::from_utf8(read(name)).unwrap();
     let model = Model::new(&read("models/chibi-tts-int4.gguf")).unwrap();
-    let reader = Reader::new(&read("models/chibi-yomi-int4.gguf"), &text("models/words.tsv")).unwrap();
+    let mut reader = Reader::new(&read("models/chibi-yomi-int4.gguf")).unwrap();
+    reader.words = Words::parse(&text("models/words.tsv")).unwrap();
     let utterance = |line: &str| {
         let cells: Vec<&str> = line.split('\t').collect();
         let numbers = |cell: &str| cell.split(' ').map(|n| n.parse().unwrap()).collect::<Vec<usize>>();
-        let utterance = reader.read(cells[0]).unwrap().unwrap();
+        let utterance = reader.read(cells[0], &Words::default()).unwrap().unwrap().utterance();
         assert_eq!(utterance.ids(), numbers(cells[1]), "{}", cells[0]);
         assert_eq!(utterance.pitches(), numbers(cells[2]), "{}", cells[0]);
         utterance

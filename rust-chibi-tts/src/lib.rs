@@ -25,34 +25,67 @@ pub mod wav;
 mod words;
 
 pub use error::Error;
-pub use model::{Model, Options, Overrides, Speech, Stages, Utterance};
+pub use kana::Reading;
+pub use model::{ChangeFrames, Model, Options, Overrides, Speech, Stages, Utterance};
 pub use reader::Reader;
+pub use words::Words;
 
-/// これを超える音量の音声は、全体を縮めてここに収める。
-const PEAK: f32 = 0.99;
+use unicode_normalization::UnicodeNormalization;
+
+/// 本家と同じく、声のモデルが 1 回で読める記号の数から、これだけ余裕を取る。
+const MARGIN: usize = 12;
+
+/// もとの文、[`Utterance::symbols`] と同じ記号、記号ごとのフレーム数を受け取り、フレーム数を書き換える関数。
+pub type ChangeTiming<'a> = &'a mut dyn FnMut(&str, &[&'static str], &mut [usize]);
+
+/// `speak` が作った音声。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spoken {
+    pub audio: Vec<f32>,
+    /// 1 回分ずつの、もとの文(長すぎれば、その一部)と読み。
+    pub utterances: Vec<(String, Utterance)>,
+}
 
 /// 文章を読む。文ごとに分けて音声を作り、つなげる。読めるところがなければ、空の音声を返す。
 ///
-/// 本家と同じく、`options.seed` は 1 回分ごとに 1 つずつ増やす。
+/// `read` は、NFKC にした 1 文を読む関数。読める音がなければ `None`、長すぎれば [`Error::TooLong`] を返す。
+/// [`Reader`] のほか、別の読みのモデルも使える。`durations` があれば、音ごとの長さを
+/// 書き換える。
+///
+/// 本家と同じく、`options.seed` は 1 回分ごとに 1 つずつ増やす。音量は [`limit_peak`] で抑えられる。
 pub fn speak(
-    reader: &Reader,
     model: &Model,
     text: &str,
     voice: usize,
     options: &Options,
-) -> Result<Vec<f32>, Error> {
+    mut read: impl FnMut(&str) -> Result<Option<Utterance>, Error>,
+    mut durations: Option<ChangeTiming>,
+) -> Result<Spoken, Error> {
     let mut options = options.clone();
-    let mut audio = Vec::new();
+    let mut spoken = Spoken { audio: Vec::new(), utterances: Vec::new() };
     // 次に読む文が最後に来る
-    let mut rest = sentences::sentences(&sentences::finished(text));
+    let mut rest = sentences(text);
     rest.reverse();
     while let Some(sentence) = rest.pop() {
-        let utterance = reader.read(&sentence);
-        let speech = utterance.and_then(|u| u.map(|u| model.speak(&u, voice, &options)).transpose());
+        let speech = read(sentence.nfkc().collect::<String>().trim()).and_then(|utterance| {
+            let Some(utterance) = utterance else { return Ok(None) };
+            if utterance.ids().len() + MARGIN > model.max_tokens() {
+                return Err(Error::TooLong);
+            }
+            let mut change = |symbols: &[&'static str], frames: &mut [usize]| {
+                if let Some(durations) = &mut durations {
+                    durations(&sentence, symbols, frames);
+                }
+            };
+            let overrides = Overrides { durations: Some(&mut change), ..Default::default() };
+            let speech = model.speak_with(&utterance, voice, &options, overrides)?;
+            Ok(Some((speech.audio, utterance)))
+        });
         match speech {
             Ok(None) => {}
-            Ok(Some(speech)) => {
-                audio.extend(speech.audio);
+            Ok(Some((audio, utterance))) => {
+                spoken.audio.extend(audio);
+                spoken.utterances.push((sentence, utterance));
                 options.seed = options.seed.wrapping_add(1);
             }
             Err(Error::TooLong) if sentence.chars().count() > 1 => {
@@ -61,12 +94,17 @@ pub fn speak(
             Err(why) => return Err(why),
         }
     }
-    limit_peak(&mut audio);
-    Ok(audio)
+    Ok(spoken)
 }
 
-/// 音割れしないように、大きすぎる音声を全体ごと小さくする。
-fn limit_peak(audio: &mut [f32]) {
+/// 文章を文ごとに分ける。終わりの記号がなければ「。」を足す。
+pub fn sentences(text: &str) -> Vec<String> {
+    sentences::sentences(&sentences::finished(text))
+}
+
+/// 音割れしないように、一番大きい音が 0.99 を超える音声を、全体ごと小さくする。
+pub fn limit_peak(audio: &mut [f32]) {
+    const PEAK: f32 = 0.99;
     let loudest = audio.iter().fold(0f32, |top, v| top.max(v.abs()));
     if loudest > PEAK {
         for v in audio {

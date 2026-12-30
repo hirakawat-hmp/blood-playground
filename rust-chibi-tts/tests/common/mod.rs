@@ -234,7 +234,7 @@ pub const WORDS: &str = "chibi-yomi-words 2\ncool\tクール\n";
 pub fn yomi() -> Vec<u8> {
     const D: usize = 32;
     let chars = ["<unk>", "今", "日", "は", "雨", "で", "す", "。", "、", "?", "ア", "イ"];
-    let kana = ["", "ア", "イ", "ウ", "エ", "オ", "カ", "キョ", "コ", "シ", "ス", "ン", "ッ"];
+    let kana = ["<blank>", "ア", "イ", "ウ", "エ", "オ", "カ", "キョ", "コ", "シ", "ス", "ン", "ッ"];
     let moras = ["<unk>", "ア", "イ", "ウ", "エ", "オ", "カ", "キョ", "コ", "シ", "ス", "ン"];
     let mut w = Writer { random: 6, ..Default::default() };
     w.str("general.architecture", "chibi-yomi");

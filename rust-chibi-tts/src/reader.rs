@@ -4,13 +4,13 @@ use std::collections::HashMap;
 
 use unicode_normalization::UnicodeNormalization;
 
-use crate::kana::{Accent, split_moras, utterance};
+use crate::kana::{Accent, Reading, split_moras};
 use crate::load::Loader;
 use crate::matrix::Packed;
 use crate::nn::{Layer, LayerNorm, Linear, add};
 use crate::text::SP;
-use crate::words::Words;
-use crate::{Error, Utterance, gguf::Gguf};
+use crate::words::{Words, take_accents, take_kana};
+use crate::{Error, gguf::Gguf};
 
 impl Loader<'_> {
     /// `decoder` なら、文字を見る attention もある層。
@@ -49,9 +49,10 @@ impl Loader<'_> {
 }
 
 pub struct Reader {
+    /// 読みを登録した単語。はじめは空で、英単語の辞書は [`Words::parse`] で読む。
+    pub words: Words,
     /// 特徴の幅。
     d: usize,
-    words: Words,
     /// 文字の番号。
     chars: HashMap<String, usize>,
     char_embed: Vec<f32>,
@@ -78,9 +79,8 @@ pub struct Reader {
 }
 
 impl Reader {
-    /// chibi-runtime 用に公開されている chibi-yomi の GGUF ファイル(レイアウト 2)と、英単語の辞書 `words.tsv` の
-    /// 中身から作る。
-    pub fn new(file: &[u8], words: &str) -> Result<Self, Error> {
+    /// chibi-runtime 用に公開されている chibi-yomi の GGUF ファイル(レイアウト 2)の中身から作る。
+    pub fn new(file: &[u8]) -> Result<Self, Error> {
         let g = Gguf::read(file)?;
         g.require_model("chibi-yomi")?;
         g.require("chibi-yomi.layout", "ja-l1-1")?;
@@ -111,7 +111,7 @@ impl Reader {
         let numbered = |list: Vec<String>| list.into_iter().enumerate().map(|(i, s)| (s, i)).collect();
         Ok(Reader {
             d,
-            words: Words::parse(words)?,
+            words: Words::default(),
             char_embed,
             char_positions: load.table("pos", int("max_chars")?, d)?,
             encoder: load.layers("encoder", "layers", "ff", d, false)?,
@@ -134,10 +134,10 @@ impl Reader {
         })
     }
 
-    /// 1 文を読む。読める音がなければ `None` を返す。
-    pub fn read(&self, sentence: &str) -> Result<Option<Utterance>, Error> {
+    /// 1 文を読む。読める音がなければ `None` を返す。`given` は、この文だけで先に使う単語。
+    pub fn read(&self, sentence: &str, given: &Words) -> Result<Option<Reading>, Error> {
         let text: String = sentence.nfkc().collect();
-        let text = self.words.replace(text.trim());
+        let (text, spans) = self.words.find(text.trim(), given);
         let chars: Vec<&str> = text.split("").filter(|c| !c.is_empty()).collect();
         if chars.is_empty() {
             return Ok(None);
@@ -146,12 +146,14 @@ impl Reader {
         for layer in &self.encoder {
             layer.apply(&mut x, chars.len(), &[]);
         }
-        let kana = self.kana(&x, chars.len());
+        let (kana, places) = take_kana(&self.kana(&x, chars.len()), &spans);
         let moras = split_moras(&kana);
         if moras.is_empty() {
             return Ok(None);
         }
-        utterance(&text, &moras, &self.accents(&moras, &x)?)
+        let mut accents = self.accents(&moras, &x)?;
+        take_accents(&moras, &spans, &places, &mut accents);
+        Ok(Reading::new(text, &moras, &accents))
     }
 
     /// 文字や拍の特徴に、位置の特徴を足したもの。
@@ -174,8 +176,8 @@ impl Reader {
         Ok(x)
     }
 
-    /// 文字ごとの枠に入るカナを選んでつなぐ。続けて同じものは 1 つにまとめる(CTC)。
-    fn kana(&self, chars: &[f32], count: usize) -> String {
+    /// 文字ごとの枠に入るカナと、その文字の位置。続けて同じものは 1 つにまとめる(CTC)。
+    fn kana(&self, chars: &[f32], count: usize) -> Vec<(&str, usize)> {
         let rows = count * self.slots.len() / self.d;
         let mut x = self.expand.apply(chars, count);
         for slots in x.chunks_exact_mut(self.slots.len()) {
@@ -185,9 +187,15 @@ impl Reader {
             layer.apply(&mut x, rows, &[]);
         }
         self.norm.apply(&mut x);
-        let mut best = choose(&self.out, &x, rows);
-        best.dedup();
-        best.iter().filter(|kana| **kana != 0).map(|kana| self.kana[*kana].as_str()).collect()
+        let mut best: Vec<_> = choose(&self.out, &x, rows).into_iter().zip(0..).collect();
+        best.dedup_by_key(|(kana, _)| *kana);
+        let slots = self.slots.len() / self.d;
+        let kana = best
+            .iter()
+            .filter(|(kana, _)| *kana != 0)
+            .map(|(kana, at)| (self.kana[*kana].as_str(), at / slots));
+        // 出力には印もあるが、印は accents が決める
+        kana.filter(|(kana, _)| !kana.contains(['\'', '/', '_', '？'])).collect()
     }
 
     fn accents(&self, moras: &[&str], chars: &[f32]) -> Result<Vec<Accent>, Error> {
