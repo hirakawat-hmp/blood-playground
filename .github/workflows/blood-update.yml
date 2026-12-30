@@ -1,0 +1,63 @@
+# Blood の新版を毎日確認し、あれば mise.toml を更新する PR を作る。
+# PR 作成には、リポジトリの Settings > Actions > General で
+# 「Allow GitHub Actions to create and approve pull requests」を有効にする必要がある。
+name: blood-update
+
+on:
+  schedule:
+    - cron: "17 22 * * *" # 日本時間 7:17
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: blood-update
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: jdx/mise-action/upgrade@v5
+        with:
+          groups: blood
+
+  # GITHUB_TOKEN で作った PR では他のワークフローが動かないので、ここでテストして結果を PR に付ける
+  test:
+    needs: update
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      statuses: write
+    env:
+      BRANCH: mise/upgrade-blood
+    steps:
+      - id: branch
+        env:
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          sha=$(git ls-remote "$REPO_URL" "refs/heads/$BRANCH" | cut -f1)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - if: steps.branch.outputs.sha
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.branch.outputs.sha }}
+          persist-credentials: false
+      - if: steps.branch.outputs.sha
+        uses: jdx/mise-action@v5
+      - id: test
+        if: steps.branch.outputs.sha
+        run: mise run test
+      - if: always() && steps.branch.outputs.sha
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.branch.outputs.sha }}
+          STATE: ${{ steps.test.outcome == 'success' && 'success' || 'failure' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
+            -f state="$STATE" -f context=blood-test -f target_url="$RUN_URL"
