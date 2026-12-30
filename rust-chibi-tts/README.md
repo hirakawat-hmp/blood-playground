@@ -43,7 +43,7 @@ x86-64 では AVX2 と FMA がある CPU(Intel は Haswell 以降)が要る。�
 - `cargo run --release --example reference -- <フォルダ>`: 公開モデルの途中の値と音声を、本家の PyTorch 版と比べる。
 - `cargo run --release --example bench -- <フォルダ>`: 声と読みのモデルの速さを測る。1 スレッドで 15 文を続けて処理し、最初の 1 回を捨てて 5 回の中央値を出す。
 
-`<フォルダ>` には、`chibi-tts-bench` の `make.sh` で作る `data` を渡す。どちらの例も、`--rounded` を付けると 8 ビットに丸める計算を調べる。
+`<フォルダ>` には、`bench/chibi-tts` の `make.sh` で作る `data` を渡す。どちらの例も、`--rounded` を付けると 8 ビットに丸める計算を調べる。
 
 | | 32 ビット小数 | 8 ビットに丸める |
 | --- | --- | --- |

@@ -15,7 +15,12 @@
 | --- | --- | --- |
 | [blood-chibi-tts](blood-chibi-tts) | Blood | 日本語音声合成モデル [chibi-tts](https://github.com/simulacra-inc/chibi-tts) の推論を一から書いたもの |
 | [rust-chibi-tts](rust-chibi-tts) | Rust | 同じものの Rust 版 |
-| [chibi-tts-bench](chibi-tts-bench) | Python など | 上の 2 つを本家と照合、計測する道具 |
+
+複数のプロトタイプを同じ条件で照合、計測する道具は、プロトタイプと分けて `bench/` に置く。
+
+| ディレクトリ | 対象 |
+| --- | --- |
+| [bench/chibi-tts](bench/chibi-tts) | `blood-chibi-tts` と `rust-chibi-tts` を本家と比べる |
 
 ## 構成
 
@@ -25,6 +30,7 @@
 .
 ├── mise.toml          # 全体の基準になる Blood と Rust の版、確認用のタスク
 ├── rustfmt.toml       # Rust 共通の書式
+├── bench/             # 照合、計測の道具(対象ごとに 1 ディレクトリ)
 ├── prototype-a/       # Blood
 │   ├── package.blood
 │   └── main.blood

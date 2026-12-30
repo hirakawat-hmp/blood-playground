@@ -14,7 +14,7 @@ pub struct Utterance {
     tokens: Tokens
 }
 
-/// folder には、chibi-tts-bench の make.sh が作る models/ と同じ名前のファイルを置く
+/// folder には、bench/chibi-tts の make.sh が作る models/ と同じ名前のファイルを置く
 pub fn Speaker.open(folder: str, p: Precision) -> Speaker needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, BadModel, BadInput } {
     let reader = Reader.open("$folder/chibi-yomi-int4.gguf", p)?
     reader.add_dictionary(std.sys.Fs.read_text("$folder/words.tsv")?)?

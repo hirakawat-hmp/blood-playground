@@ -1,7 +1,7 @@
 //! 本家の PyTorch 版が出した数値と比べる。長さが違うか、音声の SN 比が 40 dB 未満なら失敗する。
 //! `--rounded` なら、本家の chibi-runtime(同じく 8 ビットに丸める)の誤差より大きいときに失敗する。
 //!
-//!   cargo run --release --example reference -- <chibi-tts-bench の data フォルダ> [--rounded]
+//!   cargo run --release --example reference -- <bench/chibi-tts の data フォルダ> [--rounded]
 
 use std::fs;
 use std::path::Path;
