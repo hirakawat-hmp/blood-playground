@@ -143,7 +143,6 @@ priv fn rounded_head(f: Head, table: Rotary, mut out: [f32], out_stride: u64) {
     let none = Vec.filled<f32>(keys.outputs, 0.0f32)
     let scores = Vec.filled<f32>(6 * keys.outputs, 0.0f32)
     let bytes = Vec.filled<u8>(6 * padded, 0u8)
-    let whole = Vec.filled<u32>(steps, 0u32)
     let shares = [0.0f32; 3]
     let sums = [0i32; 192]
     let r = 0u64
@@ -155,10 +154,8 @@ priv fn rounded_head(f: Head, table: Rotary, mut out: [f32], out_stride: u64) {
             let count = std.num.min(3u64, n - part * 3)
             for k in 0..count {
                 let from = (part * 3 + k) * keys.outputs
-                shares[k] = softmax_whole(scores[from..from + steps], scale, mut whole)
                 let at = 2 * k * padded
-                byte_of(whole, 8u32, mut bytes[at..at + steps])
-                byte_of(whole, 0u32, mut bytes[at + padded..at + padded + steps])
+                shares[k] = softmax_bytes(scores[from..from + steps], scale, mut bytes[at..at + 2 * padded], padded)
             }
             for b in 0..values.outputs / 32 {
                 let used = std.num.min(32u64, width - b * 32)
@@ -203,25 +200,48 @@ priv fn largest(row: [f32]) -> f32 {
         for v in row { top = std.f32.max(top, v) }
         return top
     }
-    let most = load(row, n - 8)
-    for i in 0..n / 8 { most = std.simd.f32x8.max(most, load(row, i * 8)) }
-    std.simd.f32x8.reduce_max(most)
+    let a = load(row, n - 8)
+    let (b, c, d) = (a, a, a)
+    for g in 0..n / 32 {
+        let i = g * 32
+        a = std.simd.f32x8.max(a, load(row, i))
+        b = std.simd.f32x8.max(b, load(row, i + 8))
+        c = std.simd.f32x8.max(c, load(row, i + 16))
+        d = std.simd.f32x8.max(d, load(row, i + 24))
+    }
+    for i in n / 32 * 4..n / 8 { a = std.simd.f32x8.max(a, load(row, i * 8)) }
+    std.simd.f32x8.reduce_max(std.simd.f32x8.max(std.simd.f32x8.max(a, b), std.simd.f32x8.max(c, d)))
 }
 
-/// exp((row - 最大値) * scale) を 0 から 65535 に丸め、合計の逆数を返す
-priv fn softmax_whole(row: [f32], scale: f32, mut out: [u32]) -> f32 {
+/// exp((row - 最大値) * scale) を 0 から 65535 に丸め、上位 8 ビットを out の前半、下位を後半(low から)に入れる。合計の逆数を返す
+priv fn softmax_bytes(row: [f32], scale: f32, mut out: [u8], low: u64) -> f32 {
     let top = largest(row)
-    let n = out.len()
-    let row = row[0..n]
+    let whole = [0u32; 64]
+    let sum = 0u32
+    let at = 0u64
+    while at < row.len() {
+        let n = std.num.min(64u64, row.len() - at)
+        sum = sum.wrapping_add(softmax_piece(row[at..at + n], top, scale, mut whole))
+        byte_of(whole, 8u32, mut out[at..at + n])
+        byte_of(whole, 0u32, mut out[low + at..low + at + n])
+        at = at + n
+    }
+    1.0f32 / sum.to_f32()
+}
+
+@inline(always)
+priv fn softmax_piece(row: [f32], top: f32, scale: f32, mut out: [u32]) -> u32 {
+    let n = row.len()
     let sum = 0u32
     for i in 0..n {
         let q = (exp((row[i] - top) * scale) * 65535.0f32 + ROUND).to_bits() & 0xffffu32
         sum = sum.wrapping_add(q)
         out[i] = q
     }
-    1.0f32 / sum.to_f32()
+    sum
 }
 
+@inline(always)
 priv fn byte_of(x: [u32], shift: u32, mut out: [u8]) {
     let n = out.len()
     let x = x[0..n]

@@ -250,15 +250,29 @@ priv fn largest_size(x: [f32]) -> f32 {
 }
 
 priv fn set_column(row: [f32], inverse: f32, mut panel: [i8], column: u64) -> i32 {
+    let small = [0i8; 64]
     let sum = 0i32
-    for g in 0..row.len() / 4 {
-        let from = row[g * 4..g * 4 + 4]
-        let at = g * 128 + column * 4
-        for i in 0..4 {
-            let q = (from[i] * inverse + ROUND).to_bits().to_i8()
-            sum = sum + q.to_i32()
-            panel[at + i] = q
+    let at = 0u64
+    while at < row.len() {
+        let n = std.num.min(64u64, row.len() - at)
+        sum = sum + round_piece(row[at..at + n], inverse, mut small)
+        for g in 0..n / 4 {
+            let to = (at / 4 + g) * 128 + column * 4
+            let _ = std.slice.copy_from(mut panel[to..to + 4], small[g * 4..g * 4 + 4])
         }
+        at = at + n
+    }
+    sum
+}
+
+@inline(always)
+priv fn round_piece(row: [f32], inverse: f32, mut out: [i8]) -> i32 {
+    let n = row.len()
+    let sum = 0i32
+    for i in 0..n {
+        let q = (row[i] * inverse + ROUND).to_bits().to_i8()
+        sum = sum.wrapping_add(q.to_i32())
+        out[i] = q
     }
     sum
 }
@@ -371,21 +385,30 @@ fn Rounded.sums_of(w: Rounded, a: [u8], b: u64, rows: u64, mut out: [i32]) {
 
 @inline(always)
 priv fn finish(sum: [i32], step: f32, low: f32, scale: [f32], sums: [f32], bias: [f32], mut y: [f32]) {
-    let step = std.simd.f32x8.splat(step)
-    let low = std.simd.f32x8.splat(low)
-    for j in 0..4 {
-        let s = std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(sum, j * 8))
-        let v = std.simd.f32x8.mul(std.simd.f32x8.mul(s, step), std.simd.f32x8.load_slice(scale, j * 8))
-        v = std.simd.f32x8.fma(low, std.simd.f32x8.load_slice(sums, j * 8), v)
-        std.simd.f32x8.store_slice(std.simd.f32x8.add(v, std.simd.f32x8.load_slice(bias, j * 8)), mut y, j * 8)
-    }
+    let (sum, scale, sums, bias) = (sum[0..32], scale[0..32], sums[0..32], bias[0..32])
+    for j in 0..32 { y[j] = std.f32.fma(low, sums[j], sum[j].to_f32() * step * scale[j]) + bias[j] }
 }
 
 /// 行を 0 から 255 に丸め、(刻み, 最小値) を返す
 priv fn round_row(x: [f32], mut out: [u8]) -> (f32, f32) {
     let least = std.simd.f32x8.splat(x[0])
     let most = least
+    let (least1, most1, least2, most2, least3, most3) = (least, most, least, most, least, most)
     let i = 0u64
+    while i + 32 <= x.len() {
+        let (a, b, c, d) = (load(x, i), load(x, i + 8), load(x, i + 16), load(x, i + 24))
+        least = std.simd.f32x8.min(least, a)
+        most = std.simd.f32x8.max(most, a)
+        least1 = std.simd.f32x8.min(least1, b)
+        most1 = std.simd.f32x8.max(most1, b)
+        least2 = std.simd.f32x8.min(least2, c)
+        most2 = std.simd.f32x8.max(most2, c)
+        least3 = std.simd.f32x8.min(least3, d)
+        most3 = std.simd.f32x8.max(most3, d)
+        i = i + 32
+    }
+    least = std.simd.f32x8.min(std.simd.f32x8.min(least, least1), std.simd.f32x8.min(least2, least3))
+    most = std.simd.f32x8.max(std.simd.f32x8.max(most, most1), std.simd.f32x8.max(most2, most3))
     while i + 8 <= x.len() {
         let v = std.simd.f32x8.load_slice(x, i)
         least = std.simd.f32x8.min(least, v)

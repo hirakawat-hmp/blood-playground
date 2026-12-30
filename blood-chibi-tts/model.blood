@@ -204,8 +204,8 @@ pub fn Model.open(path: str, p: Precision) -> Model needs { std.sys.Fs } fails {
     }
 }
 
-/// 1 つの発話を合成する。ids と stress は、端の記号も含む音素の番号とピッチの値
-pub fn Model.speak(m: Model, ids: [u64], stress: [u64], o: Options) -> Speech fails { BadInput } {
+/// 1 つの発話を合成する。ids と stress は、端の記号も含む音素の番号とピッチの値。音声が長くなりすぎると TooLong
+pub fn Model.speak(m: Model, ids: [u64], stress: [u64], o: Options) -> Speech fails { BadInput, TooLong } {
     m.speak_given(ids, stress, o, Given {})?
 }
 
@@ -242,7 +242,7 @@ priv fn Model.require_valid(m: Model, ids: [u64], stress: [u64], o: Options) fai
     }
 }
 
-fn Model.speak_given(m: Model, ids: [u64], stress: [u64], o: Options, given: Given) -> Speech fails { BadInput } {
+fn Model.speak_given(m: Model, ids: [u64], stress: [u64], o: Options, given: Given) -> Speech fails { BadInput, TooLong } {
     let c = m.config
     let n = ids.len()
     m.require_valid(ids, stress, o)?
@@ -263,7 +263,8 @@ fn Model.speak_given(m: Model, ids: [u64], stress: [u64], o: Options, given: Giv
         }
     }
     let frames = owner.len()
-    if frames == 0 || frames > c.max_frames { fail BadInput { why: "音声が長すぎます。文を分けてください" } }
+    if frames == 0 { fail BadInput { why: "長さがすべて 0 です" } }
+    if frames > c.max_frames { fail TooLong {} }
     let x = m.frame_position.apply(place, frames)
     let voice = m.frame_voices.view_of()[o.voice * c.channels..(o.voice + 1) * c.channels]
     for t in 0..frames {

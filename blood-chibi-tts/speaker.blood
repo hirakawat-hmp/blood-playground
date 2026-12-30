@@ -14,11 +14,18 @@ pub struct Utterance {
     tokens: Tokens
 }
 
-/// folder には、bench/chibi-tts の make.sh が作る models/ と同じ名前のファイルを置く
-pub fn Speaker.open(folder: str, p: Precision) -> Speaker needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, BadModel, BadInput } {
-    let reader = Reader.open("$folder/chibi-yomi-int4.gguf", p)?
-    reader.add_dictionary(std.sys.Fs.read_text("$folder/words.tsv")?)?
-    Speaker { model: Model.open("$folder/chibi-tts-int4.gguf", p)?, reader: move reader }
+/// 合成した単位。順につなげると、文章全体の音声になる
+pub struct Spoken {
+    utterance: Utterance
+    audio: Vec<f32>
+    /// 記号ごとの長さ(フレーム数)
+    durations: Vec<u64>
+}
+
+/// 声のモデル、読みのモデル、辞書のファイルを、並列で読み込む
+pub fn Speaker.open(tts: str, yomi: str, dictionaries: [str], p: Precision) -> Speaker needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, BadModel, BadInput } {
+    let (model, reader) = all { Model.open(tts, p)?, Reader.open(yomi, dictionaries, p)? }
+    Speaker { model: move model, reader: move reader }
 }
 
 /// 1 文を、合成する単位にする。読める音がなければ空
@@ -43,20 +50,69 @@ priv fn Speaker.pieces(s: Speaker, sentence: str, given: Words) -> Vec<Utterance
     out
 }
 
-/// 文章を文に分けて読み、合成する単位にする
-pub fn Speaker.plan(s: Speaker, text: str, given: Words) -> Vec<Utterance> fails { BadInput } {
+/// 文章を文に分けて読み、合成する単位にする。文ごとに並列で読む
+pub fn Speaker.plan(s: Speaker, text: str, given: Words) -> Vec<Utterance> needs { std.tasks.Tasks } fails { BadInput } {
+    let sentences = s.reader.sentences(finished(text))
+    let read = std.tasks.par_map_dynamic(sentences, 1, |sentence| s.attempt(sentence, given))
     let out: Vec<Utterance> = []
-    for sentence in s.reader.sentences(finished(text)) {
-        for u in move s.utterances(sentence, given)? { out.push(move u) }
+    for r in move read {
+        let units = r?
+        for u in move units { out.push(move u) }
     }
     out
 }
 
-/// 文章の音声。given は、この文章だけの単語
-pub fn Speaker.speak(s: Speaker, text: str, o: Options, given: Words) -> Vec<f32> fails { BadInput } {
-    let audio: Vec<f32> = []
-    for u in s.plan(text, given)? {
-        for v in s.model.speak(u.tokens.ids, u.tokens.stress, o)?.audio { audio.push(v) }
+priv fn Speaker.attempt(s: Speaker, sentence: str, given: Words) -> Result<Vec<Utterance>, BadInput> {
+    try { .Ok(s.utterances(sentence, given)?) } catch { BadInput { why } => .Err(BadInput { why }) }
+}
+
+/// 文章の音声。given は、この文章だけの単語。文ごとに並列で作る(本数は std.tasks.PoolTasks が決める)
+pub fn Speaker.speak(s: Speaker, text: str, o: Options, given: Words) -> Vec<Spoken> needs { std.tasks.Tasks } fails { BadInput } {
+    let units = s.plan(text, given)?
+    if o.durations.len() > 0 && units.len() > 1 { fail BadInput { why: "長さを指定できるのは、1 文のときだけです" } }
+    let done: Vec<Spoken> = []
+    // 音声が長くなりすぎた単位は分ける。分けると後ろの番号と種がずれるので、最初に分けた所から後ろを作り直す
+    while done.len() < units.len() {
+        let from = done.len()
+        let made = std.tasks.for_n_bounded(units.len() - from, std.num.clamp(std.tasks.Tasks.width(), 1, 64), |k| {
+            s.model.say(units[from + k], from + k, o)
+        })
+        let next: Vec<Utterance> = []
+        let whole = true
+        let k = from
+        for r in move made {
+            let u = units[k]
+            k = k + 1
+            match move r {
+                .Ok(spoken) => {
+                    if whole { done.push(move spoken) }
+                    next.push(u.clone())
+                }
+                .Err(.Long) => {
+                    if o.durations.len() > 0 { fail BadInput { why: "音声が長すぎます。長さを短くしてください" } }
+                    whole = false
+                    for part in move s.pieces(u.sentence, given)? { next.push(move part) }
+                }
+                .Err(.Bad(why)) => fail BadInput { why }
+            }
+        }
+        units.truncate(from)
+        for u in move next { units.push(move u) }
     }
-    audio
+    done
+}
+
+priv enum Problem { Long, Bad(str) }
+
+/// index 番目の単位を話す。雑音の種は、本家と同じく 1 つごとに 1 ずつ増やす
+priv fn Model.say(m: Model, u: Utterance, index: u64, o: Options) -> Result<Spoken, Problem> {
+    let mine = o.clone()
+    mine.seed = o.seed.wrapping_add(index.to_u32())
+    try {
+        let s = m.speak(u.tokens.ids, u.tokens.stress, mine)?
+        .Ok(Spoken { utterance: u.clone(), audio: s.audio, durations: s.durations })
+    } catch {
+        TooLong {} => .Err(.Long)
+        BadInput { why } => .Err(.Bad(why))
+    }
 }

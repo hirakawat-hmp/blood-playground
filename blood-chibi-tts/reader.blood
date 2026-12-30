@@ -22,7 +22,9 @@ pub struct Reader {
     slots: u64
     chars: Map<u32, u64>
     unknown_char: u64
+    /// [文字の種類, widen の入力]
     char_values: Vec<f32>
+    widen: Linear
     char_places: Vec<f32>
     encoder: Vec<ReadingLayer>
     expand: Linear
@@ -73,24 +75,32 @@ priv fn File.attention(f: File, name: str, n: u64, p: Precision) -> Attention fa
     }
 }
 
-priv fn File.reading_layers(f: File, name: str, count: str, width: str, decoder: bool, p: Precision) -> Vec<ReadingLayer> fails { BadModel } {
-    let n = f.int("chibi-yomi.d")?
+/// 層ごとに並列で読み込む
+priv fn File.reading_layers(f: File, name: str, count: str, width: str, decoder: bool, p: Precision) -> Vec<ReadingLayer> needs { std.tasks.Tasks } fails { BadModel } {
     let wide = f.int("chibi-yomi.$width")?
+    let numbers = [k for k in 0..f.int("chibi-yomi.$count")?]
+    let made = std.tasks.par_map_dynamic(numbers, 1, |k| f.reading_layer("$name.layers.$k", wide, decoder, p))
     let out: Vec<ReadingLayer> = []
-    for k in 0..f.int("chibi-yomi.$count")? {
-        let at = "$name.layers.$k"
-        let cross: Option<(Norm, Attention)> = .None
-        if decoder { cross = .Some((f.norm("$at.norm2", n)?, f.attention("$at.multihead_attn", n, p)?)) }
-        out.push(ReadingLayer {
-            norm1: f.norm("$at.norm1", n)?,
-            attention: f.attention("$at.self_attn", n, p)?,
-            cross: move cross,
-            norm2: f.norm(if decoder { "$at.norm3" } else { "$at.norm2" }, n)?,
-            expand: f.linear("$at.linear1", n, wide, p)?,
-            project: f.linear("$at.linear2", wide, n, p)?,
-        })
-    }
+    for layer in move made { out.push(layer?) }
     out
+}
+
+priv fn File.reading_layer(f: File, at: str, wide: u64, decoder: bool, p: Precision) -> Result<ReadingLayer, BadModel> {
+    try { .Ok(f.one_reading_layer(at, wide, decoder, p)?) } catch { BadModel { why } => .Err(BadModel { why }) }
+}
+
+priv fn File.one_reading_layer(f: File, at: str, wide: u64, decoder: bool, p: Precision) -> ReadingLayer fails { BadModel } {
+    let n = f.int("chibi-yomi.d")?
+    let cross: Option<(Norm, Attention)> = .None
+    if decoder { cross = .Some((f.norm("$at.norm2", n)?, f.attention("$at.multihead_attn", n, p)?)) }
+    ReadingLayer {
+        norm1: f.norm("$at.norm1", n)?,
+        attention: f.attention("$at.self_attn", n, p)?,
+        cross: move cross,
+        norm2: f.norm(if decoder { "$at.norm3" } else { "$at.norm2" }, n)?,
+        expand: f.linear("$at.linear1", n, wide, p)?,
+        project: f.linear("$at.linear2", wide, n, p)?,
+    }
 }
 
 priv fn position(list: [str], name: str) -> u64 fails { BadModel } {
@@ -100,7 +110,10 @@ priv fn position(list: [str], name: str) -> u64 fails { BadModel } {
     fail BadModel { why: "読みのモデルの表に $name がありません" }
 }
 
-pub fn Reader.open(path: str, p: Precision) -> Reader needs { std.sys.Fs } fails { std.sys.IoError, BadModel } {
+/// dictionaries は、辞書のファイルの場所
+pub fn Reader.open(path: str, dictionaries: [str], p: Precision) -> Reader needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, BadModel, BadInput } {
+    let texts: Vec<str> = []
+    for d in dictionaries { texts.push(std.sys.Fs.read_text(d)?) }
     let f = File.open(path)?
     if f.text("general.architecture")? != "chibi-yomi" || f.int("chibi.layout")? != 2 {
         fail BadModel { why: "$path は chibi-yomi の layout 2 ではありません" }
@@ -124,30 +137,42 @@ pub fn Reader.open(path: str, p: Precision) -> Reader needs { std.sys.Fs } fails
     let mora_ids = Map.new<str, u64>()
     for i in 0..moras.len() { mora_ids.insert(moras[i].clone(), i) }
     let answers = f.texts("chibi-yomi.tokens")?
-    // 文字の値は細い形で入っているので、先に広げておく
+    let (encoder, slot_encoder, decoder, (unicode, kana, words)) = all {
+        f.reading_layers("encoder", "layers", "ff", false, p)?,
+        f.reading_layers("slot_encoder", "slot_layers", "ff", false, p)?,
+        f.reading_layers("accent.decoder", "accent_layers", "accent_ff", true, p)?,
+        dictionary(texts)?,
+    }
     let widen = Linear.exact(f.tensor("embed.1.weight", n * narrow)?, Vec.filled<f32>(n, 0.0f32), narrow)
     Reader {
         channels: n, heads, slots,
         unknown_char: position(chars, "<unk>")?,
-        char_values: widen.apply(f.tensor("embed.0.weight", chars.len() * narrow)?, chars.len()),
+        char_values: f.tensor("embed.0.weight", chars.len() * narrow)?,
+        widen: move widen,
         char_places: f.tensor("pos.weight", f.int("chibi-yomi.max_chars")? * n)?,
-        encoder: f.reading_layers("encoder", "layers", "ff", false, p)?,
+        encoder: move encoder,
         expand: f.linear("expand", n, slots * n, p)?,
         slot_values: f.tensor("slot.weight", slots * n)?,
-        slot_encoder: f.reading_layers("slot_encoder", "slot_layers", "ff", false, p)?,
+        slot_encoder: move slot_encoder,
         norm: f.norm("norm", n)?,
         out: f.linear("out", n, answers.len(), .Exact)?,
         unknown_mora: position(moras, "<unk>")?,
         mora_values: f.tensor("accent.embed.weight", moras.len() * n)?,
         mora_places: f.tensor("accent.pos.weight", f.int("chibi-yomi.accent_max_moras")? * n)?,
-        decoder: f.reading_layers("accent.decoder", "accent_layers", "accent_ff", true, p)?,
+        decoder: move decoder,
         accent_norm: f.norm("accent.norm", n)?,
         falls: f.linear("accent.fall", n, 2, .Exact)?,
         boundary: f.linear("accent.boundary", n, boundaries.len(), .Exact)?,
         long: f.linear("accent.long", n, 2, .Exact)?,
         chars: move char_ids, moras: move mora_ids, answers: move answers,
-        unicode: Unicode.new(), kana: Kana.new(), words: Words.new(),
+        unicode: move unicode, kana: move kana, words: move words,
     }
+}
+
+priv fn dictionary(texts: [str]) -> (Unicode, Kana, Words) fails { BadInput } {
+    let (unicode, kana, words) = (Unicode.new(), Kana.new(), Words.new())
+    for text in texts { words.add_dictionary(kana, unicode.nfkc(text))? }
+    (unicode, kana, words)
 }
 
 /// 辞書のファイルの中身を足す
@@ -186,7 +211,14 @@ pub fn Reader.read(r: Reader, sentence: str, given: Words) -> Reading fails { Ba
     if count * r.channels > r.char_places.len() { fail TooLong {} }
     let nothing = Reading { prepared: prepared.clone(), kana: "", tokens: "", long: [], written: "" }
     if count == 0 { return nothing }
-    let x = embed_all(ids, r.char_values, r.char_places, r.channels)
+    // 文字の値は細い形で入っているので、使う文字の分だけ広げる
+    let narrow = r.widen.inputs
+    let values = Vec.with_capacity<f32>(count * narrow)
+    for id in ids {
+        for v in r.char_values.view_of()[id * narrow..(id + 1) * narrow] { values.push(v) }
+    }
+    let x = r.widen.apply(values, count)
+    add(mut x, r.char_places.view_of()[0..count * r.channels])
     r.run(r.encoder, mut x, count, [])
     let (kana, places) = take_kana(r.answer(x, count), spans)
     let moras = r.kana.moras(kana)

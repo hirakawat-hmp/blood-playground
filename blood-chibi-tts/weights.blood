@@ -74,15 +74,18 @@ fn File.tensor(f: File, name: str, count: u64) -> Vec<f32> fails { BadModel } {
     }
     if t.elem_type != Q4_1 { fail BadModel { why: "$name は対応していない形式です" } }
     // 20 バイトに 32 個。float16 の刻みと最小値、続いて 4 ビットの値で、前の 16 個が下位、後の 16 個が上位
-    let out = Vec.with_capacity<f32>(count)
-    for b in 0..raw.len() / 20 {
-        let block = raw[b * 20..(b + 1) * 20]
-        let step = half(block, 0)
-        let least = half(block, 2)
-        for j in 0..16 { out.push((block[4 + j] & 15u8).to_f32() * step + least) }
-        for j in 0..16 { out.push((block[4 + j] >> 4).to_f32() * step + least) }
-    }
+    let out = Vec.filled<f32>(raw.len() / 20 * 32, 0.0f32)
+    for b in 0..raw.len() / 20 { expand(raw[b * 20..(b + 1) * 20], mut out[b * 32..(b + 1) * 32]) }
     out
+}
+
+/// 4 ビットの値 32 個を小数にする。長さをそろえて切り出しておくと、まとめて計算できる
+priv fn expand(block: [u8], mut out: [f32]) {
+    let step = half(block, 0)
+    let least = half(block, 2)
+    let packed = block[4..20]
+    for j in 0..16 { out[j] = (packed[j] & 15u8).to_f32() * step + least }
+    for j in 0..16 { out[16 + j] = (packed[j] >> 4).to_f32() * step + least }
 }
 
 priv fn half(b: [u8], at: u64) -> f32 {

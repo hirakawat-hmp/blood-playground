@@ -78,21 +78,23 @@ priv fn numbers(field: str) -> Vec<u64> fails { BadInput } {
     out
 }
 
+/// name に指定があればそのファイル、なければフォルダの中のファイル
+priv fn Arguments.file(a: Arguments, name: str, usual: str) -> str { a.values.lookup(name) ?? "${a.words[1]}/$usual" }
+
 priv fn Arguments.model(a: Arguments) -> Model needs { std.sys.Fs } fails { std.sys.IoError, BadModel } {
-    Model.open(a.values.lookup("--tts") ?? "${a.words[1]}/chibi-tts-int4.gguf", a.precision)?
+    Model.open(a.file("--tts", "chibi-tts-int4.gguf"), a.precision)?
 }
 
-priv fn Arguments.reader(a: Arguments) -> Reader needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, BadModel, BadInput } {
-    let r = Reader.open(a.values.lookup("--yomi") ?? "${a.words[1]}/chibi-yomi-int4.gguf", a.precision)?
-    r.add_dictionary(std.sys.Fs.read_text("${a.words[1]}/words.tsv")?)?
-    for path in a.dictionaries { r.add_dictionary(std.sys.Fs.read_text(path)?)? }
+priv fn Arguments.reader(a: Arguments) -> Reader needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, BadModel, BadInput } {
+    let dictionaries: Vec<str> = ["${a.words[1]}/words.tsv"]
+    for path in a.dictionaries { dictionaries.push(path.clone()) }
+    let r = Reader.open(a.file("--yomi", "chibi-yomi-int4.gguf"), dictionaries, a.precision)?
     for (word, reading) in a.given { r.add_word(word, reading)? }
     r
 }
 
-priv fn speak(a: Arguments) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, BadInput, BadModel } {
-    let model = a.model()?
-    let o = Options {
+priv fn Arguments.options(a: Arguments, model: Model) -> Options fails { BadInput } {
+    Options {
         voice: if a.values.lookup("--voice") is .Some(name) { model.voice(name)? } else { 0 },
         speed: a.number("--speed", 1.0f32)?,
         pitch_shift: a.number("--pitch-shift", 0.0f32)? * 0.05776227f32, // ln(2) / 12
@@ -100,33 +102,50 @@ priv fn speak(a: Arguments) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.
         seed: if a.values.lookup("--seed") is .Some(n) { (numbers(n)?[0] % 4294967296).to_u32() } else { 0u32 },
         durations: if a.values.lookup("--durations") is .Some(list) { numbers(list)? } else { [] },
     }
-    let text = a.words[3].clone()
-    let plan: Vec<Utterance> = []
+}
+
+priv fn speak(a: Arguments) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, BadInput, BadModel } {
+    let text = a.words[3]
+    let spoken: Vec<Spoken> = []
+    let rate = 0u64
     if a.values.lookup("--phones") is .Some(written) {
-        plan.push(Utterance { sentence: text.clone(), tokens: model.tokens(written)?, written: written.clone() })
-    } else if a.values.lookup("--kana") is .Some(kana) {
-        let written = a.reader()?.from_kana(kana, text)?
-        plan.push(Utterance { sentence: text.clone(), tokens: model.tokens(written)?, written: move written })
+        let model = a.model()?
+        rate = model.sample_rate()
+        spoken.push(model.speak_written(text, written, a.options(model)?)?)
     } else {
-        let s = Speaker { model: move model, reader: a.reader()? }
-        plan = s.plan(text, Words.new())?
-        model = s.model
+        // 2 つのモデルを並列で読み込む
+        let (model, reader) = all { a.model()?, a.reader()? }
+        rate = model.sample_rate()
+        let o = a.options(model)?
+        if a.values.lookup("--kana") is .Some(kana) {
+            spoken.push(model.speak_written(text, reader.from_kana(kana, text)?, o)?)
+        } else {
+            spoken = Speaker { model: move model, reader: move reader }.speak(text, o, Words.new())?
+        }
     }
-    if plan.len() == 0 { fail BadInput { why: "読める文がありません" } }
-    if o.durations.len() > 0 && plan.len() > 1 { fail BadInput { why: "--durations は、1 文のときだけ使えます" } }
+    if spoken.len() == 0 { fail BadInput { why: "読める文がありません" } }
     let audio: Vec<f32> = []
-    for u in plan {
-        let s = model.speak(u.tokens.ids, u.tokens.stress, o)?
+    for s in spoken {
         for v in s.audio { audio.push(v) }
-        std.sys.Stdio.write_out("${u.sentence}\n  ${u.written}\n  ${std.text.join([std.text.show(d) for d in s.durations], " ")}\n")?
+        std.sys.Stdio.write_out("${s.utterance.sentence}\n  ${s.utterance.written}\n  ${std.text.join([std.text.show(d) for d in s.durations], " ")}\n")?
     }
-    std.sys.Fs.write(a.words[2], wav(audio, model.sample_rate()))?
+    std.sys.Fs.write(a.words[2], wav(audio, rate))?
+}
+
+/// 自分で書いた読みを、1 回で話す
+priv fn Model.speak_written(m: Model, text: str, written: str, o: Options) -> Spoken fails { BadInput } {
+    let u = Utterance { sentence: text.clone(), tokens: m.tokens(written)?, written: written.clone() }
+    let s = try { m.speak(u.tokens.ids, u.tokens.stress, o)? } catch {
+        TooLong {} => fail BadInput { why: "音声が長すぎます。文を分けてください" }
+        BadInput { why } => fail BadInput { why }
+    }
+    Spoken { utterance: move u, audio: s.audio, durations: s.durations }
 }
 
 @derive(std.Json)
 priv struct Line { text: str, prepared: str, kana: str, tokens: str, long: Vec<bool>, written: str }
 
-priv fn read(a: Arguments) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, BadInput, BadModel } {
+priv fn read(a: Arguments) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, BadInput, BadModel } {
     let reader = a.reader()?
     for i in 2..a.words.len() {
         let r = try { reader.read(a.words[i], Words.new())? } catch {
@@ -147,7 +166,7 @@ priv fn median(mut times: Vec<u64>) -> (f64, str) {
 }
 
 /// 読みのモデルだけを読み込んで、決めた 15 文を読む時間を測る
-priv fn bench_reader(a: Arguments) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, BadInput, BadModel } {
+priv fn bench_reader(a: Arguments) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, BadInput, BadModel } {
     let r = a.reader()?
     let texts = [line.split("\t")[0].clone() for line in std.sys.Fs.read_text(a.words[2])?.trim().lines()]
     let times: Vec<u64> = []
@@ -165,8 +184,8 @@ priv fn bench_reader(a: Arguments) needs { std.sys.Fs, std.sys.Stdio } fails { s
     std.sys.Stdio.write_out("読み: 中央値 $ms ms($all)\n")?
 }
 
-/// 決めた 15 文を続けて処理する時間を、声と読みのモデルそれぞれで測る
-priv fn bench(a: Arguments) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, BadInput, BadModel } {
+/// 決めた 15 文を続けて処理する時間を、声と読みのモデルそれぞれで測る。そのあと、文章としてまとめて話す時間も測る
+priv fn bench(a: Arguments) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, BadInput, BadModel, TooLong } {
     let m = a.model()?
     let inputs: Vec<Tokens> = []
     let texts: Vec<str> = []
@@ -204,9 +223,18 @@ priv fn bench(a: Arguments) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.
     }
     let (ms, all) = median(mut times)
     std.sys.Stdio.write_out("読み: 中央値 $ms ms($all)、${texts.len()} 文のうち $same 文が本家と同じ\n")?
+
+    let times: Vec<u64> = []
+    for _ in 0..6 {
+        let start = std.perf.now_ns()
+        s.speak(std.text.join(texts, ""), Options {}, Words.new())?.len().black_box()
+        times.push(std.perf.now_ns() - start)
+    }
+    let (ms, all) = median(mut times)
+    std.sys.Stdio.write_out("文章から音声まで、${std.tasks.Tasks.width()} 並列: 中央値 $ms ms($all)\n")?
 }
 
-priv fn run(list: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, BadInput, BadModel } {
+priv fn run(list: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad, BadInput, BadModel, TooLong } {
     let a = arguments(list)?
     let count = a.words.len()
     let command = if count > 0 { a.words[0].clone() } else { "" }
@@ -228,10 +256,11 @@ priv fn run(list: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.s
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         try { run(std.os.args())? } catch {
             BadInput { why } => { std.sys.Stdio.eprintln(why); 1u8 }
             BadModel { why } => { std.sys.Stdio.eprintln(why); 1u8 }
+            TooLong {} => { std.sys.Stdio.eprintln("音声が長すぎます。文を分けてください"); 1u8 }
             std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("$path を読み書きできません"); 1u8 }
             _ => ?
         }
