@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/header.svg" alt="rust-chibi-tts" width="100%">
+</p>
+
 # rust-chibi-tts
 
 日本語音声合成モデル [chibi-tts](https://github.com/simulacra-inc/chibi-tts) の推論を Rust で一から書いたもの。漢字かな交じりの文章を渡すと、読みのモデル [chibi-yomi](https://github.com/simulacra-inc/chibi-yomi) で読みとアクセントを決め、24 kHz の音声を作る。CPU だけで動く。本家、Blood 版(`blood-chibi-tts`)、Rust 版を比べるために作っている。
