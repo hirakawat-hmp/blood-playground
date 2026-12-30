@@ -125,7 +125,7 @@ rust = { version = "1.101.0", components = "clippy,rustfmt", targets = "wasm32-u
 [blood-update](.github/workflows/blood-update.yml) が毎朝 7 時ごろ(日本時間)に新版を確認し、あればルートの `mise.toml` を更新する PR を作る。出て 24 時間たった版だけが対象。
 
 - 全プロトタイプのテストとビルドの結果が、`blood-test` として PR に付く。手元では `mise run test` で同じテストを動かせる。
-- PR をためても 1 本のまま、最新版に置き換わる。取り込みたいときにマージする。
+- PR をためても 1 本のまま、最新版に置き換わる。取り込みたいときに、[運用ルールの手順](CONTRIBUTING.md#blood-の更新-pr)でマージする。
 - 自前の `mise.toml` で Blood の版を固定したディレクトリは、更新されない。
 
 動かすには、GitHub の Settings > Actions > General で「Allow GitHub Actions to create and approve pull requests」を有効にする。すぐ確認したいときは、Actions の画面から手動で実行する。

@@ -7,6 +7,8 @@
 3. PR を作る。1 つの PR で触るプロトタイプは、なるべく 1 つにする。
 4. `ci` が通ったら、squash でマージする。
 
+`main` は GitHub の保護ルールで守っていて、直接の push、強制 push、削除、`ci` が通っていない PR のマージはできない。
+
 ## CI
 
 [ci](.github/workflows/ci.yml) が、PR を更新したときと `main` に入ったときに動く。対象のプロトタイプごとに、次を順に実行する。
@@ -54,7 +56,11 @@
 
 ## Blood の更新 PR
 
-`blood-update` が作る PR では、`ci` ではなく `blood-test` の結果を見る(中身は全プロトタイプの `mise run test`)。GitHub の制限で、ワークフローが作った PR の `ci` は承認するまで動かない。
+`blood-update` が作る PR には、全プロトタイプのテスト結果が `blood-test` として付く。ただし、`main` の保護ルールが求めるのは `ci` で、`blood-test` だけではマージできない。GitHub の制限で、ワークフローが作った PR の `ci` は承認するまで動かないので、次の順に進める。
+
+1. `blood-test` が成功していることを確かめる。
+2. PR の画面で「Approve workflows to run」を押す。PR が新しい版に更新されたら、もう一度押す。
+3. `ci` が通ったら、squash でマージする。
 
 失敗したら、その PR で直すか、該当のプロトタイプを元の版に固定する([README](README.md#ディレクトリごとに版やツールを変える))。
 
