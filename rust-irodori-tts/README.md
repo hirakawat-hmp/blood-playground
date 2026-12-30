@@ -22,7 +22,7 @@ cargo run --release -- "<whisper>ここだけの話だけど、</whisper>[ため
 
 ### GPU を使う
 
-`--gpu` を付けると、時間のかかる部分(音声の潜在表現を作る本体と、波形の変換)を GPU で計算する。[wgpu](https://github.com/gfx-rs/wgpu) を使うので、Mac(Metal)、Windows(DirectX 12、Vulkan)、Linux(Vulkan)のどれでも同じように動く。
+`--gpu` を付けると、時間のかかる部分(音声の潜在表現を作る本体と、波形の変換)を GPU で計算する。[wgpu](https://github.com/gfx-rs/wgpu) を使うので、Mac(Metal)、Windows(DirectX 12、Vulkan)、Linux(Vulkan)を同じプログラムで扱える。計算の正しさは、CPU 上で Vulkan を動かす SwiftShader で確かめた。実物の GPU ではまだ動かしておらず、速さも測っていない。
 
 ```sh
 cargo run --release -- --gpu --voice me.wav "この声で読みます。"
