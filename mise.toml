@@ -1,0 +1,29 @@
+# mise のレジストリに blood が入ったのは 2026.12.17
+min_version = "2026.12.17"
+
+[tools]
+# Blood は 1.0 まで互換性がないので、latest にせず版を固定する
+blood = "0.0.27"
+
+# 全プロトタイプのテスト。1 つ失敗しても残りを続ける
+[tasks.test]
+description = "全プロトタイプで blood check と blood test を動かす"
+run = '''
+#!/usr/bin/env bash
+failed=
+while IFS= read -r package; do
+  dir=$(dirname "$package")
+  echo "== $dir"
+  (cd "$dir" && mise exec -- blood check && mise exec -- blood test) || failed="$failed $dir"
+done < <(git ls-files '*package.blood')
+if [ -n "$failed" ]; then
+  echo "失敗:$failed" >&2
+  exit 1
+fi
+'''
+
+# .github/workflows/blood-update.yml が毎日使う。更新するのはこのファイルの版だけ
+[upgrade_prs.groups.blood]
+tools = ["blood"]
+bump = true
+minimum_release_age = "24h"
