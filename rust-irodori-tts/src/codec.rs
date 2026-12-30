@@ -7,6 +7,8 @@ use std::cell::RefCell;
 
 use crate::Error;
 use crate::buffer::{Buffer, Shared};
+use crate::gpu::Gpu;
+use crate::gpu::codec as gpu;
 use crate::kernels::PANEL;
 use crate::linear::{Rows, Weights, apply, multiply};
 use crate::load::Loader;
@@ -22,7 +24,7 @@ const REACH: usize = 27;
 /// 一度に流す音声の長さ。後半の層の入力が L2 キャッシュに収まる。
 const CHUNK: usize = 960;
 /// これだけ余分に復号すれば、その前の音声は変わらない。
-const DECODE_REACH: usize = 8;
+pub const DECODE_REACH: usize = 8;
 /// 符号化の、1 回の長さと、前後に余分に見る長さ。
 const ENCODE_FRAMES: usize = 96;
 const ENCODE_REACH: usize = 6;
@@ -50,7 +52,13 @@ struct Stage {
     units: Vec<Unit>,
 }
 
-pub struct Decoder {
+/// 音声にするところ。
+pub enum Decoder {
+    Cpu(CpuDecoder),
+    Gpu(gpu::Decoder),
+}
+
+pub struct CpuDecoder {
     in_proj: Weights,
     conv_in: Weights,
     stages: Vec<Stage>,
@@ -451,22 +459,49 @@ impl Up {
 }
 
 impl Decoder {
-    pub fn load(l: &Loader) -> Result<Self, Error> {
+    /// `gpu` があれば、そこで計算する。
+    pub fn load(l: &Loader, gpu: Option<&Gpu>) -> Result<Self, Error> {
+        const RATES: [usize; 4] = [12, 10, 8, 2];
         let rates = l.file.numbers("irodori-tts.codec.decoder_rates")?;
-        if rates != [12.0, 10.0, 8.0, 2.0] || l.file.size("irodori-tts.codec.hop_length")? != HOP {
+        if rates != RATES.map(|r| r as f64) || l.file.size("irodori-tts.codec.hop_length")? != HOP {
             return Err(Error::Model("対応していない形の音声の復号器です".into()));
         }
+        Ok(match gpu {
+            Some(gpu) => Decoder::Gpu(gpu::Decoder::load(l, gpu, &RATES)?),
+            None => Decoder::Cpu(CpuDecoder::load(l, &RATES)?),
+        })
+    }
+
+    /// 潜在表現(`フレーム × LATENT`)の `from` から `to` フレームまでを、48 kHz の音声にする。
+    pub fn run(
+        &self,
+        pool: &Pool,
+        gpu: Option<&Gpu>,
+        latent: &[f32],
+        from: usize,
+        to: usize,
+    ) -> Result<Vec<f32>, Error> {
+        match (self, gpu) {
+            (Decoder::Cpu(own), _) => Ok(own.run(pool, latent, from, to)),
+            (Decoder::Gpu(own), Some(gpu)) => own.run(gpu, latent, from, to),
+            (Decoder::Gpu(_), None) => unreachable!("GPU で読み込んだものは、GPU で動かす"),
+        }
+    }
+}
+
+impl CpuDecoder {
+    fn load(l: &Loader, rates: &[usize]) -> Result<Self, Error> {
         let mut channels = 1536;
         let mut stages = Vec::new();
         for (b, rate) in rates.iter().enumerate() {
             let name = format!("codec.dec.blk.{b}");
             stages.push(Stage {
-                up: Up::load(l, &name, [channels, channels / 2, *rate as usize])?,
+                up: Up::load(l, &name, [channels, channels / 2, *rate])?,
                 units: units(l, &name, channels / 2)?,
             });
             channels /= 2;
         }
-        Ok(Decoder {
+        Ok(CpuDecoder {
             in_proj: l.exact().wide_convolution("codec.dec.in_proj", 1, LATENT, 1024)?,
             conv_in: l.wide_convolution("codec.dec.conv_in", 7, 1024, 1536)?,
             stages,
@@ -476,8 +511,7 @@ impl Decoder {
         })
     }
 
-    /// 潜在表現(`フレーム × LATENT`)の `from` から `to` フレームまでを、48 kHz の音声にする。
-    pub fn run(&self, pool: &Pool, latent: &[f32], from: usize, to: usize) -> Vec<f32> {
+    fn run(&self, pool: &Pool, latent: &[f32], from: usize, to: usize) -> Vec<f32> {
         // 前後の、音声に影響するところだけを計算する
         let first = from.saturating_sub(DECODE_REACH);
         let last = (to + DECODE_REACH).min(latent.len() / LATENT);
@@ -541,7 +575,13 @@ struct Down {
     weights: Weights,
 }
 
-pub struct Encoder {
+/// 音声を潜在表現にするところ。
+pub enum Encoder {
+    Cpu(Box<CpuEncoder>),
+    Gpu(gpu::Encoder),
+}
+
+pub struct CpuEncoder {
     conv_in: Weights,
     stages: Vec<(Vec<Unit>, Down)>,
     snake: Snake,
@@ -550,15 +590,51 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    pub fn load(l: &Loader) -> Result<Self, Error> {
-        let rates = l.file.numbers("irodori-tts.codec.encoder_rates")?;
-        if rates != [2.0, 8.0, 10.0, 12.0] {
+    /// `gpu` があれば、そこで計算する。
+    pub fn load(l: &Loader, gpu: Option<&Gpu>) -> Result<Self, Error> {
+        const RATES: [usize; 4] = [2, 8, 10, 12];
+        if l.file.numbers("irodori-tts.codec.encoder_rates")? != RATES.map(|r| r as f64) {
             return Err(Error::Model("対応していない形の音声の符号化器です".into()));
         }
+        Ok(match gpu {
+            Some(gpu) => Encoder::Gpu(gpu::Encoder::load(l, gpu, &RATES)?),
+            None => Encoder::Cpu(Box::new(CpuEncoder::load(l, &RATES)?)),
+        })
+    }
+
+    /// 48 kHz の音声を潜在表現にする。半端な長さは、終わりを折り返して 1 フレームにする。
+    pub fn run(&self, pool: &Pool, gpu: Option<&Gpu>, audio: &[f32]) -> Result<Vec<f32>, Error> {
+        let missing = audio.len().next_multiple_of(HOP) - audio.len();
+        if audio.is_empty() || missing >= audio.len() {
+            return Err(Error::Input("参照の音声が短すぎます".into()));
+        }
+        let mut audio = audio.to_vec();
+        let last = audio.len() - 1;
+        audio.extend_from_within(last - missing..last);
+        audio[last + 1..].reverse();
+        let frames = audio.len() / HOP;
+        let mut out = Vec::with_capacity(frames * LATENT);
+        for from in (0..frames).step_by(ENCODE_FRAMES) {
+            let to = (from + ENCODE_FRAMES).min(frames);
+            let (first, last) = (from.saturating_sub(ENCODE_REACH), (to + ENCODE_REACH).min(frames));
+            let audio = &audio[first * HOP..last * HOP];
+            let latent = match (self, gpu) {
+                (Encoder::Cpu(own), _) => own.window(pool, audio),
+                (Encoder::Gpu(own), Some(gpu)) => own.window(gpu, audio)?,
+                (Encoder::Gpu(_), None) => unreachable!("GPU で読み込んだものは、GPU で動かす"),
+            };
+            out.extend_from_slice(&latent[(from - first) * LATENT..(to - first) * LATENT]);
+        }
+        Ok(out)
+    }
+}
+
+impl CpuEncoder {
+    fn load(l: &Loader, rates: &[usize]) -> Result<Self, Error> {
         let mut channels = 64;
         let mut stages = Vec::new();
         for (b, rate) in rates.iter().enumerate() {
-            let (name, stride, out) = (format!("codec.enc.blk.{b}"), *rate as usize, 2 * channels);
+            let (name, stride, out) = (format!("codec.enc.blk.{b}"), *rate, 2 * channels);
             let inputs = stride * channels;
             let half = |part: &str| l.file.tensor(&format!("{name}.down.{part}"), &[out, inputs]);
             let (first, second) = (half("first")?, half("second")?);
@@ -575,34 +651,13 @@ impl Encoder {
             stages.push((units(&precise, &name, channels)?, Down { stride, snake, weights }));
             channels = out;
         }
-        Ok(Encoder {
+        Ok(CpuEncoder {
             conv_in: l.exact().wide_convolution("codec.enc.conv_in", 7, 1, 64)?,
             stages,
             snake: l.snake("codec.enc.snake", channels)?,
             conv_out: l.wide_convolution("codec.enc.conv_out", 3, channels, 1024)?,
             mean: l.exact().linear("codec.bottleneck.mean", 1024, LATENT)?,
         })
-    }
-
-    /// 48 kHz の音声を潜在表現にする。半端な長さは、終わりを折り返して 1 フレームにする。
-    pub fn run(&self, pool: &Pool, audio: &[f32]) -> Result<Vec<f32>, Error> {
-        let missing = audio.len().next_multiple_of(HOP) - audio.len();
-        if audio.is_empty() || missing >= audio.len() {
-            return Err(Error::Input("参照の音声が短すぎます".into()));
-        }
-        let mut audio = audio.to_vec();
-        let last = audio.len() - 1;
-        audio.extend_from_within(last - missing..last);
-        audio[last + 1..].reverse();
-        let frames = audio.len() / HOP;
-        let mut out = Vec::with_capacity(frames * LATENT);
-        for from in (0..frames).step_by(ENCODE_FRAMES) {
-            let to = (from + ENCODE_FRAMES).min(frames);
-            let (first, last) = (from.saturating_sub(ENCODE_REACH), (to + ENCODE_REACH).min(frames));
-            let latent = self.window(pool, &audio[first * HOP..last * HOP]);
-            out.extend_from_slice(&latent[(from - first) * LATENT..(to - first) * LATENT]);
-        }
-        Ok(out)
     }
 
     fn window(&self, pool: &Pool, audio: &[f32]) -> Vec<f32> {

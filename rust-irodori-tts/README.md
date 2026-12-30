@@ -4,7 +4,7 @@
 
 # rust-irodori-tts
 
-日本語音声合成モデル [Irodori-TTS](https://github.com/Aratako/Irodori-TTS) の推論を Rust で一から書いたもの。文章を渡すと 48 kHz の音声を作る。参照の音声を渡すとその声で読み、話し方を言葉で指定することもできる。CPU だけで動かし、できるだけ速くするために作っている。
+日本語音声合成モデル [Irodori-TTS](https://github.com/Aratako/Irodori-TTS) の推論を Rust で一から書いたもの。文章を渡すと 48 kHz の音声を作る。参照の音声を渡すとその声で読み、話し方を言葉で指定することもできる。CPU だけでも動き、GPU も使える。できるだけ速くするために作っている。
 
 対象は、4 回の計算で音声を作る [Irodori-TTS v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF)(13 億パラメータ)。
 
@@ -19,6 +19,16 @@ cargo run --release -- "<whisper>ここだけの話だけど、</whisper>[ため
 ```
 
 `--voice` がないと、`--seed` ごとに違う声になる。60 秒に収まらない長さの文章は、自動で分けて同じ声で読む。前の音声の続きを作る `--previous`、長さの指定、1 行ずつ読む `--lines` などは `--help` で見られる。ライブラリとしては `Engine` を使う。
+
+### GPU を使う
+
+`--gpu` を付けると、時間のかかる部分(音声の潜在表現を作る本体と、波形の変換)を GPU で計算する。[wgpu](https://github.com/gfx-rs/wgpu) を使うので、Mac(Metal)、Windows(DirectX 12、Vulkan)、Linux(Vulkan)のどれでも同じように動く。
+
+```sh
+cargo run --release -- --gpu --voice me.wav "この声で読みます。"
+```
+
+GPU の計算は 32 ビット小数なので、既定の CPU の計算(8 ビット)より公式に近い音声になる。文章や声の特徴を読むモデルと、長さを決めるモデルは CPU で計算する。
 
 参照の音声の音質は、作る音声にも写る。高い音が弱い録音を渡すと、こもった声になる(公式も同じ)。
 
@@ -56,7 +66,7 @@ cargo run --release -- "<whisper>ここだけの話だけど、</whisper>[ため
 - 40 回計算する v5-Small(言葉で声を作る機能を含む)と、DeNA の PDD 版(4 回、2 回)、軽いデコーダー
 - 電子透かし(SilentCipher)
 - LoRA、話者の埋め込み、計算済みの声のファイル(`.pt`)の読み込み
-- 複数の文章をまとめて計算すること、GPU での計算、学習
+- 複数の文章をまとめて計算すること、学習
 
 ## 中身
 
@@ -68,11 +78,13 @@ cargo run --release -- "<whisper>ここだけの話だけど、</whisper>[ため
 | `src/latent.rs`、`src/duration.rs` | 参照の音声と前の音声を読むモデル、長さを決めるモデル |
 | `src/dit.rs`、`src/attention.rs`、`src/noise.rs` | 雑音から音声の潜在表現を作る本体。雑音は PyTorch と同じ数になる |
 | `src/codec.rs`、`src/audio.rs` | 潜在表現と波形の変換(DAC-VAE)、WAV の読み書きと音量の調整 |
+| `src/gpu.rs`、`src/gpu/` | wgpu での計算。行列の掛け算と、本体、波形の変換 |
 | `src/linear.rs`、`src/kernels.rs`、`src/math.rs` | 行列の掛け算と、CPU の命令ごとの計算 |
 | `src/gguf.rs`、`src/load.rs`、`src/buffer.rs`、`src/pool.rs` | モデルの読み込み、メモリ、スレッド |
 
 - 行列は、重みも入力も 8 ビットに丸めて整数で掛ける。`--exact` を付けると 32 ビット小数で計算する。遅くなり、メモリも増える。
 - 参照の音声を読むモデルの最初の段は、いつも 32 ビット小数で計算する。丸めると声がずれ、その声で読む音声が 3% ほど短くなったため。
+- GPU には重みを 16 ビット小数で置き、計算は 32 ビット小数でする。GPU の特別な機能は使わない。
 - AMX の命令は、Rust の安定版にまだ関数がないので `asm!` で書いている。
 
 ## 公式との照合

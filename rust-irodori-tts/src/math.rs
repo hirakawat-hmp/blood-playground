@@ -384,9 +384,9 @@ fn quantize(x: &[f32], inverse: f32, out: &mut [u8]) {
 /// 周期のある活性化関数 x + sin²(αx) / α の、チャンネルごとの値。
 pub struct Snake {
     /// α / π
-    turn: Vec<f32>,
+    pub turn: Vec<f32>,
     /// 1 / α
-    inverse: Vec<f32>,
+    pub inverse: Vec<f32>,
 }
 
 impl Snake {

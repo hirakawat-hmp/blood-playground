@@ -6,6 +6,8 @@ use crate::Error;
 use crate::attention::{Attention, HEAD, Keys, Rope};
 use crate::buffer::{Buffer, Shared};
 use crate::codec::LATENT;
+use crate::gpu::Gpu;
+use crate::gpu::dit as gpu;
 use crate::linear::{Rows, Weights, apply, multiply, multiply_gated};
 use crate::load::Loader;
 use crate::math::{self, After};
@@ -21,10 +23,21 @@ struct Block {
     gate: Weights,
     out: Weights,
     q_norm: Vec<f32>,
-    k_norm: Vec<f32>,
     act: Weights,
     up: Weights,
     down: Weights,
+}
+
+/// 層を計算するところ。
+enum Layers {
+    Cpu { in_proj: Weights, blocks: Vec<Block>, out_norm: Vec<f32>, out_proj: Weights },
+    Gpu(gpu::Layers),
+}
+
+/// 計算するところに合わせて詰めた、条件の鍵と値。
+pub enum Packed {
+    Cpu(Vec<Keys>),
+    Gpu(gpu::Keys),
 }
 
 /// 1 つの層の、ずらす量、広げる量、門。
@@ -53,10 +66,9 @@ struct Buffers {
 }
 
 pub struct Dit {
-    in_proj: Weights,
-    blocks: Vec<Block>,
-    out_norm: Vec<f32>,
-    out_proj: Weights,
+    layers: Layers,
+    /// 層ごとの、鍵の正規化の重み。
+    k_norms: Vec<Vec<f32>>,
     width: usize,
     time_width: usize,
     eps: f32,
@@ -64,6 +76,8 @@ pub struct Dit {
     exact: bool,
     /// 時刻と進む幅ごとの、層への条件。値は時刻だけで決まるので、一度計算したら使い回す。
     changes: HashMap<(u32, u32), Vec<[Change; 2]>>,
+    /// `changes` を GPU に置いたもの。
+    gpu_changes: HashMap<(u32, u32), wgpu::Buffer>,
     buffers: Buffers,
 }
 
@@ -83,7 +97,8 @@ impl ContextWeights {
 }
 
 impl Dit {
-    pub fn load(l: &Loader) -> Result<Self, Error> {
+    /// `gpu` があれば、層の計算はそこでする。
+    pub fn load(l: &Loader, gpu: Option<&Gpu>) -> Result<Self, Error> {
         let file = l.file;
         file.require("irodori-tts.flow", "meanflow")?;
         let width = file.size("irodori-tts.dit.dim")?;
@@ -101,30 +116,40 @@ impl Dit {
                 gate: square("attn_gate")?,
                 out: square("attn_o")?,
                 q_norm: l.floats(&part("q_norm"), &[width / HEAD, HEAD])?,
-                k_norm: l.floats(&part("k_norm"), &[width / HEAD, HEAD])?,
                 act: l.matrix(&part("ffn_gate"), width, inner)?,
                 up: l.matrix(&part("ffn_up"), width, inner)?,
                 down: l.matrix(&part("ffn_down"), inner, width)?,
             })
         };
+        let count = file.size("irodori-tts.dit.num_layers")?;
+        let eps = file.number("irodori-tts.norm_eps")? as f32;
+        let layers = match gpu {
+            Some(gpu) => Layers::Gpu(gpu::Layers::load(l, gpu, width, count, eps)?),
+            None => Layers::Cpu {
+                in_proj: l.exact().linear("dit.in_proj", LATENT, width)?,
+                blocks: (0..count).map(block).collect::<Result<_, Error>>()?,
+                out_norm: l.floats("dit.out_norm", &[width])?,
+                out_proj: l.exact().linear("dit.out_proj", width, LATENT)?,
+            },
+        };
+        let k_norm = |i: usize| l.floats(&format!("dit.blk.{i}.k_norm"), &[width / HEAD, HEAD]);
         Ok(Dit {
-            in_proj: l.exact().linear("dit.in_proj", LATENT, width)?,
-            blocks: (0..file.size("irodori-tts.dit.num_layers")?).map(block).collect::<Result<_, Error>>()?,
-            out_norm: l.floats("dit.out_norm", &[width])?,
-            out_proj: l.exact().linear("dit.out_proj", width, LATENT)?,
+            layers,
+            k_norms: (0..count).map(k_norm).collect::<Result<_, Error>>()?,
             width,
             time_width: file.size("irodori-tts.dit.timestep_dim")?,
-            eps: file.number("irodori-tts.norm_eps")? as f32,
+            eps,
             theta: file.number("irodori-tts.rope_theta")? as f32,
             exact: l.exact,
             changes: HashMap::new(),
+            gpu_changes: HashMap::new(),
             buffers: Buffers::default(),
         })
     }
 
     /// 条件 1 種類(行ごとの特徴)の鍵と値を作る。前の音声の鍵だけは、`rope` で位置を付ける。
     pub fn context(&self, pool: &Pool, weights: &ContextWeights, x: &[f32], rope: Option<&Rope>) -> Context {
-        let layer = |(block, (kw, vw)): (&Block, &(Weights, Weights))| {
+        let layer = |(k_norm, (kw, vw)): (&Vec<f32>, &(Weights, Weights))| {
             let n = x.len() / kw.inputs;
             let mut rows = Rows::default();
             rows.reset(kw, n);
@@ -137,14 +162,14 @@ impl Dit {
             multiply(pool, &rows, n, &mut [(kw, &mut k), (vw, &mut v)]);
             for (at, k) in k.as_chunks_mut::<HEAD>().0.iter_mut().enumerate() {
                 let h = at % (self.width / HEAD);
-                math::rms_norm(k, &block.k_norm[h * HEAD..][..HEAD], self.eps);
+                math::rms_norm(k, &k_norm[h * HEAD..][..HEAD], self.eps);
                 if let Some(rope) = rope {
                     rope.turn(k, at * HEAD / self.width, h);
                 }
             }
             (k, v)
         };
-        Context { layers: self.blocks.iter().zip(&weights.layers).map(layer).collect() }
+        Context { layers: self.k_norms.iter().zip(&weights.layers).map(layer).collect() }
     }
 
     /// 前の音声の、`positions` フレーム目から始まる特徴の位置。
@@ -154,12 +179,18 @@ impl Dit {
     }
 
     /// 層ごとに、条件をつなげて注意機構の形に詰める。
-    pub fn pack(&self, pool: &Pool, contexts: &[&Context]) -> Vec<Keys> {
-        let layer = |i: usize| {
-            let parts: Vec<_> = contexts.iter().map(|c| (&c.layers[i].0[..], &c.layers[i].1[..])).collect();
-            Keys::pack(pool, self.exact, self.width / HEAD, &parts)
+    pub fn pack(&self, pool: &Pool, gpu: Option<&Gpu>, contexts: &[&Context]) -> Packed {
+        let layer = |i: usize| -> Vec<(&[f32], &[f32])> {
+            contexts.iter().map(|c| (&c.layers[i].0[..], &c.layers[i].1[..])).collect()
         };
-        (0..self.blocks.len()).map(layer).collect()
+        let layers = (0..self.k_norms.len()).map(layer);
+        match (&self.layers, gpu) {
+            (Layers::Gpu(own), Some(gpu)) => Packed::Gpu(own.pack(gpu, &layers.collect::<Vec<_>>())),
+            _ => {
+                let pack = |parts: Vec<_>| Keys::pack(pool, self.exact, self.width / HEAD, &parts);
+                Packed::Cpu(layers.map(pack).collect())
+            }
+        }
     }
 
     /// `noise`(`フレーム × LATENT`)から、時刻 1 から 0 まで `steps` 回で潜在表現を作る。`start` は最初のフレームの
@@ -168,21 +199,38 @@ impl Dit {
     pub fn sample(
         &mut self,
         l: &Loader,
+        gpu: Option<&Gpu>,
         noise: Vec<f32>,
         start: usize,
-        keys: &[Keys],
+        keys: &Packed,
         steps: usize,
         mut step: impl FnMut(&[f32], &[f32]),
     ) -> Result<Vec<f32>, Error> {
         let time = |i: usize| 1.0 - i as f32 / steps as f32;
         let times: Vec<_> = (0..steps).map(|i| (time(i), time(i) - time(i + 1))).collect();
         self.prepare(l, &times)?;
-        let rope = self.rope(start..start + noise.len() / LATENT);
+        let rows = noise.len() / LATENT;
+        let rope = self.rope(start..start + rows);
+        let space = match (&self.layers, gpu) {
+            (Layers::Gpu(own), Some(gpu)) => Some((own, gpu, own.space(gpu, rows, &rope))),
+            _ => None,
+        };
         let mut buffers = std::mem::take(&mut self.buffers);
         let mut x = noise;
         for (now, width) in times {
-            let changes = &self.changes[&(now.to_bits(), width.to_bits())];
-            let v = self.velocity(l.pool, &x, &rope, keys, changes, &mut buffers);
+            let key = (now.to_bits(), width.to_bits());
+            let changes = &self.changes[&key];
+            let v = match (&space, keys) {
+                (Some((own, gpu, space)), Packed::Gpu(keys)) => {
+                    let changes = self.gpu_changes.entry(key).or_insert_with(|| {
+                        let parts = changes.iter().flatten().flat_map(|c| [&c.shift, &c.scale, &c.gate]);
+                        gpu::Layers::changes(gpu, &parts.flatten().copied().collect::<Vec<_>>())
+                    });
+                    own.velocity(gpu, &x, space, keys, changes)?
+                }
+                (None, Packed::Cpu(keys)) => self.velocity(l.pool, &x, &rope, keys, changes, &mut buffers),
+                _ => unreachable!("鍵と値は、同じところで計算する形に詰めてある"),
+            };
             step(&x, &v);
             for (x, v) in x.iter_mut().zip(v) {
                 *x -= v * width;
@@ -226,7 +274,7 @@ impl Dit {
             Ok::<_, Error>(x)
         };
         let mut all = vec![Vec::new(); times.len()];
-        for i in 0..self.blocks.len() {
+        for i in 0..self.k_norms.len() {
             let layer = |which: &str| {
                 let name = format!("dit.blk.{i}.{which}_ada");
                 let [shift, scale] =
@@ -256,13 +304,16 @@ impl Dit {
         changes: &[[Change; 2]],
         b: &mut Buffers,
     ) -> Vec<f32> {
+        let Layers::Cpu { in_proj, blocks, out_norm, out_proj } = &self.layers else {
+            unreachable!("GPU の層は sample が計算する");
+        };
         let width = self.width;
         let n = x.len() / LATENT;
-        let mut x = apply(pool, &self.in_proj, x);
+        let mut x = apply(pool, in_proj, x);
         b.out.resize(n * width);
         let y = &mut b.out;
         let mut before: Option<&[f32]> = None;
-        for (i, block) in self.blocks.iter().enumerate() {
+        for (i, block) in blocks.iter().enumerate() {
             let [attn, ffn] = &changes[i];
             self.enter(pool, &mut x, before.map(|gate| (&**y, gate)), attn, &block.q, &mut b.rows);
             let attention = Attention {
@@ -271,7 +322,7 @@ impl Dit {
                 k: &block.k,
                 v: &block.v,
                 gate: Some(&block.gate),
-                norms: Some((&block.q_norm, &block.k_norm, self.eps)),
+                norms: Some((&block.q_norm, &self.k_norms[i], self.eps)),
                 rope,
                 window: n,
                 context: Some(&keys[i]),
@@ -306,9 +357,9 @@ impl Dit {
         }
         for (x, y) in x.chunks_exact_mut(width).zip(y.chunks_exact(width)) {
             math::add_scaled(x, y, before.expect("層は 1 つ以上ある"));
-            math::rms_norm(x, &self.out_norm, self.eps);
+            math::rms_norm(x, out_norm, self.eps);
         }
-        apply(pool, &self.out_proj, &x)
+        apply(pool, out_proj, &x)
     }
 
     /// 前の層の結果に門を掛けて足し、正規化して、次の行列の入力にする。

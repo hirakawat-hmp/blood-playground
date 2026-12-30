@@ -1,6 +1,6 @@
 //! 行列の掛け算を GPU 向けに何通りか書き、速さと正しさを比べる試作。
 //!
-//! 使い方: cargo run --release --features gpu --example gpu_speed
+//! 使い方: cargo run --release --example gpu_speed
 
 use std::fmt::Write;
 use std::time::Instant;

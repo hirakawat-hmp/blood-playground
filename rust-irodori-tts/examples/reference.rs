@@ -1,6 +1,6 @@
 //! 公式の PyTorch 版の途中の値と比べる。値は bench/irodori-tts/dump.py で作る。
 //!
-//! 使い方: cargo run --release --example reference -- <モデル> <dump.py の出力先> <参照の WAV> [--exact] [--same-length]
+//! 使い方: cargo run --release --example reference -- <モデル> <dump.py の出力先> <参照の WAV> [--exact] [--gpu] [--same-length]
 //!
 //! --same-length は、長さを公式に合わせる。8 ビットの計算だと長さが 1、2 フレーム変わり、そのままでは比べられない。
 
@@ -31,8 +31,14 @@ fn main() {
     let [model, folder, clip] = [0, 1, 2].map(|i| args.get(i).expect("引数が足りません").as_str());
     let exact = args.iter().any(|a| a == "--exact");
     let same_length = args.iter().any(|a| a == "--same-length");
+    let gpu = args.iter().any(|a| a == "--gpu");
     let precision = if exact { Precision::Exact } else { Precision::Int8 };
-    let mut engine = Engine::open(Path::new(model), precision, default_threads()).unwrap();
+    let mut engine = (if gpu { Engine::open_on_gpu } else { Engine::open })(
+        Path::new(model),
+        precision,
+        default_threads(),
+    )
+    .unwrap();
     let clip = Audio::from_wav(&std::fs::read(clip).unwrap()).unwrap();
     let voice = engine.voice(std::slice::from_ref(&clip)).unwrap();
     let previous = engine.previous(&clip, "本日は晴天なり。").unwrap();

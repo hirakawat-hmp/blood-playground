@@ -34,6 +34,7 @@ const USAGE: &str = "\
   --no-split               60 秒に収まらない文章も、分けずに 1 回で作る(長さは 60 秒になる)
 
 計算
+  --gpu                    本体と波形の計算を GPU でする
   --steps <数>             計算の回数(既定: 4)
   --exact                  8 ビットに丸めず、32 ビット小数で計算する。遅い
   --threads <数>           使うスレッドの数(既定: CPU の数)
@@ -64,12 +65,14 @@ fn run(args: Vec<String>) -> Result<(), String> {
     let (mut model, mut output) = ("models/irodori-tts-v5-small-mf-q8.gguf".to_owned(), "out.wav".to_owned());
     let (mut texts, mut voices, mut previous, mut previous_text) = (Vec::new(), Vec::new(), None, None);
     let (mut precision, mut threads, mut lines, mut count) = (Precision::Int8, default_threads(), false, 1);
+    let mut gpu = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--lines" => lines = true,
             "--no-trim" => options.trim = false,
             "--no-split" => options.split = false,
+            "--gpu" => gpu = true,
             "--exact" => precision = Precision::Exact,
             _ if !arg.starts_with("--") => texts.push(arg),
             _ => {
@@ -119,15 +122,17 @@ fn run(args: Vec<String>) -> Result<(), String> {
     }
 
     let start = Instant::now();
-    let mut engine = Engine::open(Path::new(&model), precision, threads).map_err(|e| {
-        let hint = if Path::new(&model).exists() {
-            ""
-        } else {
-            "。公開モデルは fetch-model.sh で取得できます"
-        };
-        format!("{model}: {e}{hint}")
-    })?;
-    if cpu() < Cpu::Avx512 && precision == Precision::Int8 {
+    let mut engine =
+        (if gpu { Engine::open_on_gpu } else { Engine::open })(Path::new(&model), precision, threads)
+            .map_err(|e| {
+                let hint = if Path::new(&model).exists() {
+                    ""
+                } else {
+                    "。公開モデルは fetch-model.sh で取得できます"
+                };
+                format!("{model}: {e}{hint}")
+            })?;
+    if !gpu && cpu() < Cpu::Avx512 && precision == Precision::Int8 {
         eprintln!("注意: この CPU には AVX-512 VNNI も AMX もないので、遅くなります");
     }
     let clips = voices.iter().map(|path| wav(path)).collect::<Result<Vec<_>, _>>()?;
@@ -139,7 +144,8 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
         _ => None,
     };
-    println!("準備: {:.0} ms({:?}、{threads} スレッド)", start.elapsed().as_secs_f64() * 1e3, cpu());
+    let gpu = engine.gpu().map(|name| format!("{name}、")).unwrap_or_default();
+    println!("準備: {:.0} ms({gpu}{:?}、{threads} スレッド)", start.elapsed().as_secs_f64() * 1e3, cpu());
 
     let mut say = |text: &str, output: &str, options: &Options| {
         let start = Instant::now();

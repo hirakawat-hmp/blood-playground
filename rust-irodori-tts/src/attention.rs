@@ -30,6 +30,11 @@ impl Rope {
         Rope { turns: positions.map(turn).collect(), halves, heads }
     }
 
+    /// 位置ごとに、cos と sin を 1 つずつ交互に並べた値。
+    pub fn values(&self) -> Vec<f32> {
+        self.turns.iter().flat_map(|[cos, sin]| cos.iter().zip(sin).flat_map(|(c, s)| [*c, *s])).collect()
+    }
+
     /// `position` 行目の、`head` 番目のヘッドの値を回す。
     #[inline(always)]
     pub fn turn(&self, x: &mut [f32; HEAD], position: usize, head: usize) {
