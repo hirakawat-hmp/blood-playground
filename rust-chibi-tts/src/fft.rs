@@ -11,7 +11,7 @@ pub struct Fft {
     /// `forward` に渡すとき、n 番目の値を置く場所。
     pub place: Vec<usize>,
     /// 2 段ずつまとめた計算ごとの、3 種類の回転 (cos, sin)。
-    stages: Vec<Vec<[(f32, f32); 3]>>,
+    pub stages: Vec<Vec<[(f32, f32); 3]>>,
 }
 
 impl Fft {
@@ -69,7 +69,7 @@ impl Fft {
 }
 
 /// 同じ長さの 4 つに分ける。
-fn split(x: &mut [Lanes]) -> [&mut [Lanes]; 4] {
+pub fn split<T>(x: &mut [T]) -> [&mut [T]; 4] {
     let quarter = x.len() / 4;
     let (front, back) = x.split_at_mut(2 * quarter);
     let ((a, b), (c, d)) = (front.split_at_mut(quarter), back.split_at_mut(quarter));

@@ -42,6 +42,12 @@ pub fn smaller(a: f32, b: f32) -> f32 {
     if b < a { b } else { a }
 }
 
+/// `exp` の多項式の係数。
+pub const EXP: [f32; 7] = [1.398_199_9e-3, 8.333_452e-3, 4.166_579_6e-2, 1.666_666_5e-1, 0.5, 1.0, 1.0];
+
+/// `gelu` の多項式の係数。
+pub const ERF: [f32; 4] = [-1.453_152, 1.421_413_7, -0.284_496_74, 0.254_829_6];
+
 /// e^x。x は約 -87 から 88 に収める。
 #[inline(always)]
 pub fn exp(x: f32) -> f32 {
@@ -50,7 +56,7 @@ pub fn exp(x: f32) -> f32 {
     let n = shifted - ROUND;
     let r = n.mul_add(2.121_944_4e-4, n.mul_add(-0.693_359_4, x));
     let mut y = 1.987_569_1e-4;
-    for c in [1.398_199_9e-3, 8.333_452e-3, 4.166_579_6e-2, 1.666_666_5e-1, 0.5, 1.0, 1.0] {
+    for c in EXP {
         y = r.mul_add(y, c);
     }
     y * f32::from_bits(shifted.to_bits().wrapping_add(127) << 23)
@@ -80,7 +86,7 @@ pub fn gelu(x: f32) -> f32 {
     let z = x.abs() * std::f32::consts::FRAC_1_SQRT_2;
     let t = 1.0 / z.mul_add(0.327_591_1, 1.0);
     let mut y = 1.061_405_4;
-    for c in [-1.453_152, 1.421_413_7, -0.284_496_74, 0.254_829_6] {
+    for c in ERF {
         y = t.mul_add(y, c);
     }
     // 標準正規分布で |x| より外側にある片側の確率

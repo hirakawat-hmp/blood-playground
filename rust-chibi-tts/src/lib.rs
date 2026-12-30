@@ -8,6 +8,10 @@ compile_error!(
     "x86-64-v3 向けにビルドしてください。.cargo/config.toml は、cargo を動かすフォルダから上だけが読まれます"
 );
 
+#[cfg(target_arch = "x86_64")]
+mod amx;
+#[cfg(target_arch = "x86_64")]
+mod avx512;
 mod error;
 mod fft;
 mod gguf;

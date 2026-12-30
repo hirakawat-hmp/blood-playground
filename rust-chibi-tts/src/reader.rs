@@ -55,7 +55,10 @@ pub struct Reader {
     d: usize,
     /// 文字の番号。
     chars: HashMap<String, usize>,
+    /// 文字の特徴は `emb` 個の細い形で入っている。使う文字の分だけ、`widen` で `d` 個に広げる。
+    emb: usize,
     char_embed: Vec<f32>,
+    widen: Packed,
     char_positions: Vec<f32>,
     encoder: Vec<Layer>,
     expand: Linear,
@@ -103,16 +106,17 @@ impl Reader {
         }
 
         let load = Loader { file: &g, precision };
-        // 文字の特徴は細い形で入っているので、先に広げておく
         let widen = load.table("embed.1", d, emb)?;
-        let widen = Packed::new(emb, d, Precision::Exact, |i, o| widen[o * emb + i]);
-        let mut char_embed = vec![0f32; chars.len() * d];
-        widen.multiply(&load.table("embed.0", chars.len(), emb)?, &mut char_embed);
+        let widen = Packed::new(emb, d, Precision::Exact, |o, column| {
+            column.copy_from_slice(&widen[o * emb..][..emb]);
+        });
         let numbered = |list: Vec<String>| list.into_iter().enumerate().map(|(i, s)| (s, i)).collect();
         Ok(Reader {
             d,
+            emb,
             words: Words::default(),
-            char_embed,
+            char_embed: load.table("embed.0", chars.len(), emb)?,
+            widen,
             char_positions: load.table("pos", int("max_chars")?, d)?,
             encoder: load.layers("encoder", "layers", "ff", d, false)?,
             expand: load.linear("expand", d, slots * d)?,
@@ -142,9 +146,14 @@ impl Reader {
         if chars.is_empty() {
             return Ok(None);
         }
-        let mut x = self.embed(&chars, &self.chars, &self.char_embed, &self.char_positions)?;
+        if chars.len() * self.d > self.char_positions.len() {
+            return Err(Error::TooLong);
+        }
+        let mut x = vec![0f32; chars.len() * self.d];
+        self.widen.multiply(&features(&chars, &self.chars, &self.char_embed, self.emb), &mut x);
+        add(&mut x, &self.char_positions);
         for layer in &self.encoder {
-            layer.apply(&mut x, chars.len(), &[]);
+            layer.apply(&mut x, &[]);
         }
         let (kana, places) = take_kana(&self.kana(&x, chars.len()), &spans);
         let moras = split_moras(&kana);
@@ -156,26 +165,6 @@ impl Reader {
         Ok(Reading::new(text, &moras, &accents))
     }
 
-    /// 文字や拍の特徴に、位置の特徴を足したもの。
-    fn embed(
-        &self,
-        items: &[&str],
-        numbers: &HashMap<String, usize>,
-        table: &[f32],
-        positions: &[f32],
-    ) -> Result<Vec<f32>, Error> {
-        if items.len() * self.d > positions.len() {
-            return Err(Error::TooLong);
-        }
-        let row = |item: &&str| {
-            let number = numbers.get(*item).unwrap_or(&numbers[UNKNOWN]);
-            &table[number * self.d..][..self.d]
-        };
-        let mut x: Vec<f32> = items.iter().flat_map(row).copied().collect();
-        add(&mut x, positions);
-        Ok(x)
-    }
-
     /// 文字ごとの枠に入るカナと、その文字の位置。続けて同じものは 1 つにまとめる(CTC)。
     fn kana(&self, chars: &[f32], count: usize) -> Vec<(&str, usize)> {
         let rows = count * self.slots.len() / self.d;
@@ -184,7 +173,7 @@ impl Reader {
             add(slots, &self.slots);
         }
         for layer in &self.slot_encoder {
-            layer.apply(&mut x, rows, &[]);
+            layer.apply(&mut x, &[]);
         }
         self.norm.apply(&mut x);
         let mut best: Vec<_> = choose(&self.out, &x, rows).into_iter().zip(0..).collect();
@@ -199,9 +188,13 @@ impl Reader {
     }
 
     fn accents(&self, moras: &[&str], chars: &[f32]) -> Result<Vec<Accent>, Error> {
-        let mut x = self.embed(moras, &self.moras, &self.mora_embed, &self.mora_positions)?;
+        if moras.len() * self.d > self.mora_positions.len() {
+            return Err(Error::TooLong);
+        }
+        let mut x = features(moras, &self.moras, &self.mora_embed, self.d);
+        add(&mut x, &self.mora_positions);
         for layer in &self.decoder {
-            layer.apply(&mut x, moras.len(), chars);
+            layer.apply(&mut x, chars);
         }
         self.accent_norm.apply(&mut x);
         let choose = |head| choose(head, &x, moras.len()).into_iter();
@@ -218,6 +211,12 @@ impl Reader {
 
 /// 表にない文字や拍の代わり。
 const UNKNOWN: &str = "<unk>";
+
+/// 文字や拍ごとの、`table` の行を並べたもの。
+fn features(items: &[&str], numbers: &HashMap<String, usize>, table: &[f32], width: usize) -> Vec<f32> {
+    let row = |item: &&str| &table[numbers.get(*item).unwrap_or(&numbers[UNKNOWN]) * width..][..width];
+    items.iter().flat_map(row).copied().collect()
+}
 
 /// 行ごとに、一番大きい出力の番号。
 fn choose(head: &Linear, x: &[f32], rows: usize) -> Vec<usize> {
