@@ -71,16 +71,22 @@ pub struct Model {
 }
 
 pub struct Options {
+    /// Model.voice で名前から探せる番号
     voice: u64 = 0
+    /// 話速。0.25 から 4 まで
     speed: f32 = 1.0f32
+    /// 声の高さに掛ける倍率の自然対数
     pitch_shift: f32 = 0.0f32
+    /// 声の高さの動きの大きさ
     pitch_range: f32 = 1.0f32
+    /// 雑音の種。同じなら同じ音声になる
     seed: u32 = 0u32
+    /// 記号ごとの長さ(フレーム数)。空ならモデルが決める
+    durations: Vec<u64> = []
 }
 
-/// 照合のとき、モデルが決める値や乱数の代わりに使うもの。空なら使わない
+/// 照合のとき、乱数の代わりに使うもの。空なら使わない
 struct Given {
-    durations: Vec<u64> = []
     noise: Vec<f32> = []
     phase_white: Vec<f32> = []
 }
@@ -90,7 +96,7 @@ pub struct Speech {
     audio: Vec<f32>
     durations: Vec<u64>
     f0: Vec<f32>
-    /// モデルが予測した長さ。Given で差し替えても変わらない
+    /// モデルが予測した長さ。Options で差し替えても変わらない
     own_durations: Vec<u64>
     hidden: Vec<f32>
     predicted: Vec<f32>
@@ -106,25 +112,11 @@ pub struct BadInput { why: str }
 const VOWELS: [str; 5] = ["a", "i", "u", "e", "o"]
 const NOT_PHONES: [str; 7] = ["<pad>", "<bos>", "<eos>", "<sp>", "_", "?", "!"]
 
-/// 重みをどう計算するか
-@derive(Copy, Eq)
-pub enum Precision {
-    /// 32 ビット小数のまま
-    Exact,
-    /// 重みと入力を 8 ビットに丸めて整数で掛ける
-    Rounded,
+fn File.linear(f: File, name: str, inputs: u64, outputs: u64, p: Precision) -> Linear fails { BadModel } {
+    Linear.new(f.tensor("$name.weight", inputs * outputs)?, f.tensor("$name.bias", outputs)?, inputs, p)
 }
 
-priv fn File.linear(f: File, name: str, inputs: u64, outputs: u64, p: Precision) -> Linear fails { BadModel } {
-    let weight = f.tensor("$name.weight", inputs * outputs)?
-    let bias = f.tensor("$name.bias", outputs)?
-    match p {
-        .Exact => Linear.exact(weight, move bias, inputs),
-        .Rounded => Linear.rounded(weight, move bias, inputs),
-    }
-}
-
-priv fn File.norm(f: File, name: str, width: u64) -> Norm fails { BadModel } {
+fn File.norm(f: File, name: str, width: u64) -> Norm fails { BadModel } {
     Norm { weight: f.tensor("$name.weight", width)?, bias: f.tensor("$name.bias", width)? }
 }
 
@@ -217,7 +209,29 @@ pub fn Model.speak(m: Model, ids: [u64], stress: [u64], o: Options) -> Speech fa
     m.speak_given(ids, stress, o, Given {})?
 }
 
-fn Model.speak_given(m: Model, ids: [u64], stress: [u64], o: Options, given: Given) -> Speech fails { BadInput } {
+/// 記号ごとの長さ(フレーム数)だけを、モデルに決めさせる。変えて Options の durations に渡せる
+pub fn Model.durations_of(m: Model, ids: [u64], stress: [u64], o: Options) -> Vec<u64> fails { BadInput } {
+    m.require_valid(ids, stress, o)?
+    let hidden = m.encoder.run(m.embed(ids, stress, o.voice), ids.len(), m.config)
+    m.durations(m.predict_durations(hidden, ids.len()), ids, o.speed)
+}
+
+pub fn Model.sample_rate(m: Model) -> u64 { m.config.sample_rate }
+
+/// 1 フレームのサンプル数
+pub fn Model.hop(m: Model) -> u64 { m.config.hop }
+
+pub fn Model.voices(m: Model) -> Vec<str> { m.config.voices.clone() }
+
+/// 声の番号
+pub fn Model.voice(m: Model, name: str) -> u64 fails { BadInput } {
+    for i in 0..m.config.voices.len() {
+        if m.config.voices[i] == name { return i }
+    }
+    fail BadInput { why: "$name という声はありません。${std.text.join(m.config.voices, "、")} から選んでください" }
+}
+
+priv fn Model.require_valid(m: Model, ids: [u64], stress: [u64], o: Options) fails { BadInput } {
     let c = m.config
     let n = ids.len()
     if n == 0 || n > c.max_tokens || stress.len() != n { fail BadInput { why: "音素は 1 個から ${c.max_tokens} 個までです" } }
@@ -226,10 +240,17 @@ fn Model.speak_given(m: Model, ids: [u64], stress: [u64], o: Options, given: Giv
     for t in 0..n {
         if ids[t] >= c.symbols.len() || stress[t] >= c.pitch_values { fail BadInput { why: "音素かピッチの値が範囲の外です" } }
     }
+}
+
+fn Model.speak_given(m: Model, ids: [u64], stress: [u64], o: Options, given: Given) -> Speech fails { BadInput } {
+    let c = m.config
+    let n = ids.len()
+    m.require_valid(ids, stress, o)?
     let hidden = m.encoder.run(m.embed(ids, stress, o.voice), n, c)
     let predicted = m.predict_durations(hidden, n)
     let own_durations = m.durations(predicted, ids, o.speed)
-    let durations = if given.durations.len() > 0 { given.durations.clone() } else { own_durations.clone() }
+    if o.durations.len() > 0 && o.durations.len() != n { fail BadInput { why: "長さは、記号と同じ $n 個にしてください" } }
+    let durations = if o.durations.len() > 0 { o.durations.clone() } else { own_durations.clone() }
     let owner: Vec<u64> = []
     let place: Vec<f32> = []
     for t in 0..n {

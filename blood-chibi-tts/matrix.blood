@@ -276,6 +276,22 @@ pub struct Linear {
     bias: Vec<f32>
 }
 
+/// 重みをどう計算するか
+@derive(Copy, Eq)
+pub enum Precision {
+    /// 32 ビット小数のまま
+    Exact,
+    /// 重みと入力を 8 ビットに丸めて整数で掛ける
+    Rounded,
+}
+
+fn Linear.new(weight: [f32], move bias: Vec<f32>, inputs: u64, p: Precision) -> Linear {
+    match p {
+        .Exact => Linear.exact(weight, move bias, inputs),
+        .Rounded => Linear.rounded(weight, move bias, inputs),
+    }
+}
+
 fn Linear.exact(weight: [f32], move bias: Vec<f32>, inputs: u64) -> Linear {
     let outputs = bias.len()
     let p = Panels.empty(inputs, outputs)

@@ -1,7 +1,7 @@
 namespace blood_chibi_tts
 
 /// モデルに渡す音素の番号とピッチの値
-pub struct Reading {
+pub struct Tokens {
     ids: Vec<u64>
     stress: Vec<u64>
 }
@@ -22,7 +22,7 @@ const BREAKS: [str; 4] = ["_", "?", "!", "<eos>"]
 
 /// `<bos> ko1 N2 ni2 chi2 wa2 _ <eos>` のような読みを、モデルの入力にする。
 /// 音素に続く数字はピッチで、1 が低い、2 が高い、3 が高くて直後に下がる
-pub fn Model.reading(m: Model, written: str) -> Reading fails { BadInput } {
+pub fn Model.tokens(m: Model, written: str) -> Tokens fails { BadInput } {
     let symbols: Vec<str> = []
     let stress: Vec<u64> = []
     for word in written.split(" ") {
@@ -54,7 +54,9 @@ pub fn Model.reading(m: Model, written: str) -> Reading fails { BadInput } {
         if at == m.config.symbols.len() { fail BadInput { why: "モデルにない記号です: $s" } }
         ids.push(at)
     }
-    Reading { ids: move ids, stress: move stress }
+    // 声の下がる位置を区別しないモデルには、ただの高い拍として渡す
+    if m.config.pitch_values == 3 { stress = [std.num.min(v, 2u64) for v in stress] }
+    Tokens { ids: move ids, stress: move stress }
 }
 
 priv fn Model.longest_phone(m: Model, text: str) -> str {

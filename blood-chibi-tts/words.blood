@@ -1,0 +1,375 @@
+namespace blood_chibi_tts
+
+// 読みの決まっている単語。英単語と単位は、読みのモデルに渡す前にカナに置き換える。ほかの単語は書かれたまま渡し、
+// モデルが答えたカナを、その単語のカナに差し替える
+
+/// 英単語だけの辞書と、どんな単語も入る辞書の 1 行目
+const ENGLISH_HEADER: str = "chibi-yomi-words 2"
+const ANY_HEADER: str = "chibi-yomi-words 3"
+const SMALL: str = "ァィゥェォャュョヮ"
+
+/// 数字の直後にあるときだけ読み替える単位。本家の表と同じ
+const UNITS: str = "ft フィート yd ヤード oz オンス lb ポンド lbs ポンド kL キロリットル ms ミリ秒 sec 秒 min 分 mph マイル毎時 kV キロボルト mA ミリアンペア Wh ワットアワー mAh ミリアンペアアワー mH ミリヘンリー kPa キロパスカル MPa メガパスカル GPa ギガパスカル atm 気圧 bar バール kB キロバイト bps ビーピーエス kbps キロビーピーエス Mbps メガビーピーエス Gbps ギガビーピーエス kJ キロジュール MJ メガジュール cal カロリー eV エレクトロンボルト keV キロエレクトロンボルト MeV メガエレクトロンボルト GeV ギガエレクトロンボルト TeV テラエレクトロンボルト Da ダルトン kDa キロダルトン lx ルクス lm ルーメン px ピクセル pt ポイント Gy グレイ mGy ミリグレイ Sv シーベルト mSv ミリシーベルト Bq ベクレル kBq キロベクレル kN キロニュートン"
+
+/// 文の中の、読みの決まっている単語
+struct Span {
+    /// 文字の位置
+    start: u64
+    end: u64
+    kana: str
+    /// 声が下がる前の拍の数。0 は下がらない。None はモデルに任せる
+    accent: Option<u64>
+}
+
+pub struct Words {
+    /// 小文字の単語か熟語 -> 読み
+    english: Map<str, str>
+    /// 書かれたままの単語 -> 読み
+    others: Map<str, str>
+    /// 一番長い熟語の単語の数と、ほかの単語の文字数
+    longest_phrase: u64
+    longest: u64
+}
+
+pub fn Words.new() -> Words {
+    Words { english: Map.new<str, str>(), others: Map.new<str, str>(), longest_phrase: 0, longest: 0 }
+}
+
+priv fn lower(c: [u32]) -> str {
+    string_of([if v >= 'A' && v <= 'Z' { v + 32u32 } else { v } for v in c])
+}
+
+priv fn is_letter(c: u32) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+priv fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+/// é や ü のような、英語の外のラテン文字か、結合文字
+priv fn is_other_latin(c: u32) -> bool {
+    c >= 0xc0u32 && c <= 0x24fu32 && c != 0xd7u32 && c != 0xf7u32 || c >= 0x1e00u32 && c <= 0x1effu32 || c >= 0x300u32 && c <= 0x36fu32
+}
+
+/// 位置 at の前と後ろが、どちらもラテン文字か数字
+priv fn inside_run(c: [u32], at: u64) -> bool {
+    at > 0 && at < c.len() && in_run(c[at - 1]) && in_run(c[at])
+}
+
+priv fn in_run(c: u32) -> bool { is_letter(c) || is_digit(c) || is_other_latin(c) }
+
+/// 英字だけの 4 文字以上の単語か、熟語。短い単語は大文字と小文字で読みが変わることがある(IT と it)
+priv fn is_english(word: str) -> bool {
+    for part in word.split(" ") {
+        if part.is_empty() { return false }
+        for c in scalars(part) {
+            if !is_letter(c) { return false }
+        }
+    }
+    word.contains(" ") || word.len() >= 4
+}
+
+/// 読み -> カナと、声の下がる位置。フカ'ツ は 2、サクラ' は 3、'サクラ は 0(下がらない)、サクラ は None
+priv fn kana_and_accent(k: Kana, reading: str) -> (str, Option<u64>) fails { BadInput } {
+    let parts = reading.split("'")
+    let kana = reading.replace("'", "")
+    for c in scalars(kana) {
+        if !(c >= 0x30a1u32 && c <= 0x30fau32 || c == 0x30fcu32) { fail BadInput { why: "読みは、カタカナと 1 つまでの ' で書いてください: $reading" } }
+    }
+    if kana.is_empty() || parts.len() > 2 { fail BadInput { why: "読みは、カタカナと 1 つまでの ' で書いてください: $reading" } }
+    if k.phones_of(k.moras(kana)) is .None { fail BadInput { why: "ー の前に伸ばす音がありません: $reading" } }
+    if parts.len() == 1 { return (kana, .None) }
+    let accent = k.moras(parts[0]).len()
+    if accent + k.moras(parts[1]).len() != k.moras(kana).len() { fail BadInput { why: "' が拍の途中にあります: $reading" } }
+    (kana, .Some(accent))
+}
+
+/// 単語を足すか、読みを置き換える。word と reading は NFKC にしておく
+fn Words.add(mut w: Words, k: Kana, word: str, reading: str) fails { BadInput } {
+    let c = scalars(word)
+    if c.len() == 0 || trimmed(c).len() != c.len() || word.contains("\t") || word.contains("\n") || word.contains("\r") {
+        fail BadInput { why: "単語が空か、余分な空白があります: '$word'" }
+    }
+    let (kana, _) = kana_and_accent(k, reading)?
+    if SMALL.contains(string_of([scalars(kana)[0]])) { fail BadInput { why: "$word の読みが、小さいカナで始まっています: $reading" } }
+    if is_english(word) {
+        w.longest_phrase = std.num.max(w.longest_phrase, word.split(" ").len())
+        w.english.insert(lower(c), reading.clone())
+    } else {
+        w.longest = std.num.max(w.longest, c.len())
+        w.others.insert(word.clone(), reading.clone())
+    }
+}
+
+/// 辞書のファイルの中身を足す。同じ単語は、後から足した読みになる
+fn Words.add_dictionary(mut w: Words, k: Kana, tsv: str) fails { BadInput } {
+    let lines = tsv.lines()
+    if lines.len() == 0 || lines[0] != ENGLISH_HEADER && lines[0] != ANY_HEADER {
+        fail BadInput { why: "辞書の 1 行目が $ENGLISH_HEADER でも $ANY_HEADER でもありません" }
+    }
+    let english = lines[0] == ENGLISH_HEADER
+    for i in 1..lines.len() {
+        let entry = lines[i].split("\t")
+        if entry.len() != 2 { fail BadInput { why: "辞書の ${i + 1} 行目が、単語、タブ、読みの形ではありません" } }
+        if english && (!is_english(entry[0]) || entry[1].contains("'")) {
+            fail BadInput { why: "辞書の ${i + 1} 行目が、英単語とカナの組ではありません" }
+        }
+        try { w.add(k, entry[0], entry[1])? } catch {
+            BadInput { why } => fail BadInput { why: "辞書の ${i + 1} 行目: $why" }
+        }
+    }
+}
+
+/// 英語の文字だけが続く範囲。Zürich のような語は、まるごと除く
+priv fn english_runs(c: [u32]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i = 0u64
+    while i < c.len() {
+        let start = i
+        let plain = true
+        while i < c.len() && (is_letter(c[i]) || is_other_latin(c[i])) {
+            plain = plain && is_letter(c[i])
+            i = i + 1
+        }
+        if i == start { i = i + 1 } else if plain { out.push((start, i)) }
+    }
+    out
+}
+
+/// 置き換える範囲と読み
+priv struct Match { start: u64, end: u64, reading: str }
+
+/// 数字の直後(空白 1 つは許す)にある単位
+priv fn unit_at(c: [u32], start: u64, end: u64) -> Option<Match> {
+    if end < c.len() && is_digit(c[end]) { return .None }
+    let from = start
+    if start >= 2 && c[start - 1] == ' ' && is_digit(c[start - 2]) { from = start - 1 } else if start == 0 || !is_digit(c[start - 1]) { return .None }
+    let name = string_of(c[start..end])
+    let f = UNITS.split(" ")
+    for i in 0..f.len() / 2 {
+        if f[2 * i] == name { return .Some(Match { start: from, end, reading: f[2 * i + 1].clone() }) }
+    }
+    .None
+}
+
+/// runs[next] から始まる、一番長い熟語か単語。given を先に探す
+priv fn english_at(w: Words, given: Words, c: [u32], runs: [(u64, u64)], next: u64) -> Option<Match> {
+    let found: Option<Match> = .None
+    let key = ""
+    let (start, _) = runs[next]
+    for n in next..std.num.min(runs.len(), next + std.num.max(w.longest_phrase, given.longest_phrase)) {
+        let (from, to) = runs[n]
+        if n > next {
+            let (_, before) = runs[n - 1]
+            for v in c[before..from] {
+                if v != ' ' { return found }
+            }
+            key.push(" ")
+        }
+        key.push(lower(c[from..to]))
+        let reading = if given.english.contains(key) { given.english.lookup(key) } else { w.english.lookup(key) }
+        if reading is .Some(r) { found = .Some(Match { start, end: to, reading: r.clone() }) }
+    }
+    found
+}
+
+/// start から書かれている、一番長い英語でない単語。英数字で始まるか終わる単語は、ほかの英数字とつながっていれば除く
+/// (GPTs の GPT や、13月 の 3月)
+priv fn other_at(w: Words, given: Words, c: [u32], start: u64) -> Option<Match> {
+    if inside_run(c, start) { return .None }
+    let end = std.num.min(c.len(), start + std.num.max(w.longest, given.longest))
+    while end > start {
+        if !inside_run(c, end) {
+            let word = string_of(c[start..end])
+            let reading = if given.others.contains(word) { given.others.lookup(word) } else { w.others.lookup(word) }
+            if reading is .Some(r) { return .Some(Match { start, end, reading: r.clone() }) }
+        }
+        end = end - 1
+    }
+    .None
+}
+
+/// NFKC の文を、読みのモデルに渡す文と、その中の単語にする。左から順に、一番長い単語を選ぶ。given は w より優先する
+fn Words.find(w: Words, k: Kana, text: str, given: Words) -> (str, Vec<Span>) fails { BadInput } {
+    let c = scalars(text)
+    let runs = english_runs(c)
+    let out: Vec<u32> = []
+    let spans: Vec<Span> = []
+    let done = 0u64
+    let next = 0u64
+    let at = 0u64
+    while at < c.len() {
+        while next < runs.len() && runs[next].0 < at { next = next + 1 }
+        let replaced: Option<Match> = .None
+        if next < runs.len() && runs[next].0 == at {
+            replaced = unit_at(c, at, runs[next].1)
+            if replaced is .None { replaced = english_at(w, given, c, runs, next) }
+        }
+        let other = other_at(w, given, c, at)
+        // 英単語と同じか長ければ、書かれたままの単語を選ぶ
+        let stays = match other {
+            .Some(o) => match replaced { .Some(r) => o.end >= r.end, .None => true }
+            .None => false
+        }
+        let .Some(m) = (if stays { other } else { replaced }) else {
+            at = at + 1
+            continue
+        }
+        for v in c[std.num.min(done, m.start)..m.start] { out.push(v) }
+        // 単位の読みは漢字のこともある(12ms は 12ミリ秒)
+        let kana = m.reading.clone()
+        let accent: Option<u64> = .None
+        if stays || kana.contains("'") {
+            let (plain, given_accent) = kana_and_accent(k, m.reading)?
+            kana = move plain
+            accent = given_accent
+        }
+        let start = out.len()
+        if stays {
+            for v in c[m.start..m.end] { out.push(v) }
+        } else {
+            for v in scalars(kana) { out.push(v) }
+        }
+        if stays || accent is .Some(_) { spans.push(Span { start, end: out.len(), kana: move kana, accent }) }
+        done = m.end
+        at = m.end
+    }
+    for v in c[done..c.len()] { out.push(v) }
+    (string_of(out), spans)
+}
+
+/// モデルが答えたカナ(それぞれ、もとの文字の位置が付く)のうち、単語の文字のものを、単語のカナに差し替える。
+/// 全体のカナと、単語のカナが占めるバイトの範囲を返す
+fn take_kana(kana: [(str, u64)], spans: [Span]) -> (str, Vec<(u64, u64)>) {
+    let out = ""
+    let places: Vec<(u64, u64)> = []
+    let i = 0u64
+    for s in spans {
+        while i < kana.len() && kana[i].1 < s.start {
+            out.push(kana[i].0)
+            i = i + 1
+        }
+        while i < kana.len() && kana[i].1 < s.end { i = i + 1 }
+        places.push((out.len(), out.len() + s.kana.len()))
+        out.push(s.kana)
+    }
+    while i < kana.len() {
+        out.push(kana[i].0)
+        i = i + 1
+    }
+    (out, places)
+}
+
+/// 拍ごとの答えを、単語のアクセントに合わせる。アクセントの決まった単語は新しい句を始め、中に境目を持たず、
+/// その句(後ろの助詞も含む)の下がる位置を決める
+fn take_accents(mut a: [Accent], moras: [str], places: [(u64, u64)], spans: [Span]) {
+    let words: Vec<(u64, u64)> = []
+    for (start, end) in places {
+        let first = 0u64
+        let at = moras[0].len()
+        while at <= start {
+            first = first + 1
+            at = at + moras[first].len()
+        }
+        let last = first
+        while at < end {
+            last = last + 1
+            at = at + moras[last].len()
+        }
+        words.push((first, last))
+    }
+    for i in 0..spans.len() {
+        let (first, last) = words[i]
+        for j in first..=last { a[j].long = false }
+        if spans[i].accent is .Some(_) {
+            for j in first..last { a[j].boundary = 0 }
+            if first > 0 && a[first - 1].boundary == 0 { a[first - 1].boundary = 1 }
+        }
+    }
+    for i in 0..spans.len() {
+        let .Some(accent) = spans[i].accent else { continue }
+        let (first, last) = words[i]
+        let end = last
+        while end + 1 < moras.len() && a[end].boundary == 0 { end = end + 1 }
+        for j in first..=end { a[j].falls = j + 1 - first == accent }
+    }
+}
+
+/// `単語=読み` を並べたもの
+priv fn some_words(pairs: str) -> Words {
+    let w = Words.new()
+    let k = Kana.new()
+    for entry in pairs.split("|") {
+        let f = entry.split("=")
+        try { w.add(k, f[0], f[1])? } catch { BadInput { .. } => () }
+    }
+    w
+}
+
+/// モデルが読む文と、`位置-位置カナ:アクセント` を並べたもの
+priv fn finds(w: Words, given: Words, text: str) -> str {
+    let nothing: Vec<Span> = []
+    let (out, spans) = try { w.find(Kana.new(), text, given)? } catch { BadInput { why } => (why, move nothing) }
+    for s in spans {
+        let accent = match s.accent { .Some(a) => "$a", .None => "-" }
+        out.push(" ${s.start}-${s.end}${s.kana}:$accent")
+    }
+    out
+}
+
+test "english words and units become kana" {
+    let w = some_words("word=ワード|rich=リッチ|push=プッシュ|mins=ミンズ")
+    let none = Words.new()
+    assert finds(w, none, "Wordとkeyword、word2、WORD") == "ワードとkeyword、ワード2、ワード"
+    assert finds(w, none, "Zürichのrich") == "Zürichのリッチ"
+    assert finds(w, none, "pushé push\u{301} push") == "pushé push\u{301} プッシュ"
+    assert finds(w, none, "12kVと30 mphと3min、12KVと5kV2とkV") == "12キロボルトと30マイル毎時と3分、12KVと5kV2とkV"
+    assert finds(w, none, "12mins") == "12ミンズ"
+}
+
+test "the longest phrase is found" {
+    let w = some_words("thank=サンク|thank you=サンキュー|thank you for coming=サンキューフォーカミング")
+    let none = Words.new()
+    assert finds(w, none, "THANK  YOU FOR COMING!") == "サンキューフォーカミング!"
+    assert finds(w, none, "Thank you forと、Thank, you") == "サンキュー forと、サンク, you"
+}
+
+test "given words come before the dictionary's" {
+    let w = some_words("東京都=トーキョ'ート|市場=シジョウ|push=プッシュ")
+    let given = some_words("京都=キョ'ウト|市場=イ'チバ|push=オス")
+    assert finds(w, given, "東京都と京都の市場でpush") == "東京都と京都の市場でオス 0-3トーキョート:3 4-6キョウト:1 7-9イチバ:1"
+}
+
+test "words of letters and digits are found as written" {
+    let none = Words.new()
+    let w = some_words("GPT=ジーピーティー|iPhone15=アイフォンジューゴ|3月=サンガツ")
+    assert finds(w, none, "GPTとiPhone15は3月") == "GPTとiPhone15は3月 0-3ジーピーティー:- 4-12アイフォンジューゴ:- 13-15サンガツ:-"
+    assert finds(w, none, "gpt、GPTs、GPT4、iPhone150、13月、éGPT") == "gpt、GPTs、GPT4、iPhone150、13月、éGPT"
+    let w = some_words("push=プッシュ|push通知=プッシュツ'ーチ|5kV=ゴキロ")
+    assert finds(w, none, "push通知とpushと5kVと6 kV") == "push通知とプッシュと5kVと6キロボルト 0-6プッシュツーチ:4 12-15ゴキロ:-"
+    assert finds(some_words("push=プ'ッシュ"), none, "変更をPUSHした") == "変更をプッシュした 3-7プッシュ:1"
+}
+
+test "wrong entries are refused" {
+    let k = Kana.new()
+    for (word, reading) in [("", "ア"), (" 深津", "フカツ"), ("深津", ""), ("深津", "'"), ("深津", "フ'カ'ツ"), ("深津", "フカ/ツ"), ("今日", "キ'ョウ"), ("今日", "ョウ"), ("mail", "ーメール"), ("work", "わーく")] {
+        let w = Words.new()
+        let refused = try {
+            w.add(k, word, reading)?
+            false
+        } catch { BadInput { .. } => true }
+        assert refused
+    }
+    for tsv in ["word\tワード", "chibi-yomi-words 1\nword\tワード", "chibi-yomi-words 2\nwork", "chibi-yomi-words 2\nIT\tアイティー", "chibi-yomi-words 2\nmail\tメ'ール"] {
+        let w = Words.new()
+        let refused = try {
+            w.add_dictionary(k, tsv)?
+            false
+        } catch { BadInput { .. } => true }
+        assert refused
+    }
+}
+
+test "a word's kana take the place of the model's" {
+    let kana = [("フ", 0u64), ("カ", 0u64), ("ズ", 1u64), ("サ", 2u64), ("ン", 3u64)]
+    let (out, places) = take_kana(kana, [Span { start: 0, end: 2, kana: "フカツ", accent: .None }])
+    assert out == "フカツサン"
+    assert places[0].0 == 0 && places[0].1 == 9
+}

@@ -1,33 +1,46 @@
-// 本家 chibi-runtime(WebAssembly、relaxed SIMD)の速さを測る。声のモデルだけで、1 スレッド
+// 本家 chibi-runtime(WebAssembly、relaxed SIMD)の速さを、声と読みのモデルそれぞれで測る。1 スレッド
 //   node upstream.mjs <tools/build.mjs でビルドした chibi-runtime> <make.sh の出力先> [測る回数]
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const [runtime, data, runs = "5"] = process.argv.slice(2);
-const dist = resolve(runtime, "dist/tts/web/relaxed");
-const tts = await import(`${dist}/chibi_tts.js`);
-await tts.default({ module_or_path: readFileSync(`${dist}/chibi_tts_bg.wasm`) });
 
-const model = readFileSync(`${data}/models/chibi-tts-int4.gguf`);
-const at = tts.reserve(model.length);
-new Uint8Array(tts.wasm_memory().buffer, at, model.length).set(model);
-const speaker = tts.Synthesizer.from_reserved();
+async function load(name) {
+  const dist = resolve(runtime, `dist/${name}/web/relaxed`);
+  const module = await import(`${dist}/chibi_${name}.js`);
+  await module.default({ module_or_path: readFileSync(`${dist}/chibi_${name}_bg.wasm`) });
+  const model = readFileSync(`${data}/models/chibi-${name}-int4.gguf`);
+  const at = module.reserve(model.length);
+  new Uint8Array(module.wasm_memory().buffer, at, model.length).set(model);
+  return module;
+}
+
+function measure(name, work) {
+  const times = [];
+  for (let run = 0; run <= Number(runs); run++) {
+    const start = performance.now();
+    work();
+    if (run) times.push(performance.now() - start); // 1 回目は準備運動
+  }
+  times.sort((a, b) => a - b);
+  console.log(`${name}: median ${times[times.length >> 1].toFixed(1)} ms (${times.map((t) => t.toFixed(0)).join(" ")})`);
+}
 
 const numbers = (field) => Uint32Array.from(field.split(" "), Number);
 const inputs = readFileSync(`${data}/bench.tsv`, "utf8").trim().split("\n").map((line) => line.split("\t"))
-  .map(([, ids, stress]) => [numbers(ids), numbers(stress)]);
+  .map(([text, ids, stress]) => ({ text, ids: numbers(ids), stress: numbers(stress) }));
+
+const speaker = (await load("tts")).Synthesizer.from_reserved();
 const none = new Float32Array();
-const times = [];
-for (let run = 0; run <= Number(runs); run++) {
-  let samples = 0;
-  const start = performance.now();
-  inputs.forEach(([ids, stress], seed) => {
+let samples = 0;
+measure("tts", () => {
+  samples = 0;
+  inputs.forEach(({ ids, stress }, seed) => {
     samples += speaker.synthesize(ids, stress, 0, 1, 0, 1, seed, none, none, undefined).length;
   });
-  const ms = performance.now() - start;
-  if (run) times.push(ms); // 1 回目は準備運動
-  else console.log(`audio ${(samples / 24000).toFixed(2)} s`);
-}
-times.sort((a, b) => a - b);
-const median = times[times.length >> 1];
-console.log(`median ${median.toFixed(1)} ms (${times.map((t) => t.toFixed(0)).join(" ")})`);
+});
+console.log(`audio ${(samples / 24000).toFixed(2)} s`);
+
+const reader = (await load("yomi")).Reader.from_reserved();
+reader.set_dictionary(readFileSync(`${data}/models/words.tsv`, "utf8"));
+measure("yomi", () => inputs.forEach(({ text }) => reader.read_layer1(text)));

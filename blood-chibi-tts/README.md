@@ -1,0 +1,85 @@
+# blood-chibi-tts
+
+日本語音声合成モデル [chibi-tts](https://github.com/simulacra-inc/chibi-tts) の推論を [Blood](https://github.com/anomalyco/blood) で一から書いたもの。漢字かな交じりの文章を渡すと、読みのモデル [chibi-yomi](https://github.com/simulacra-inc/chibi-yomi) で読みとアクセントを決め、24 kHz の音声を作る。CPU だけで動き、行列計算、FFT、Unicode の正規化も Blood で書いてある(外の C ライブラリは使わない)。
+
+## 使い方
+
+モデルは [chibi-tts-bench](../chibi-tts-bench) の `make.sh` で取得する。
+
+```sh
+(cd ../chibi-tts-bench && ./make.sh data)
+BLOOD_CPU=native blood build --release -o chibi
+./chibi speak ../chibi-tts-bench/data/models hello.wav "こんにちは。今日はいい天気ですね。" --voice mio
+```
+
+`BLOOD_CPU=native` は、動かすマシンの CPU 専用の命令を使う指定。x86-64 で AVX512 VNNI があると、整数の掛け算が大幅に速くなる。ない CPU では、`--exact` を付けた 32 ビット小数の計算のほうが速い。動作を確かめたのは Linux の x86-64 だけ。
+
+| やりたいこと | 書き方 |
+| --- | --- |
+| 声、話速、高さ、抑揚、雑音の種を変える | `--voice mio --speed 1.2 --pitch-shift 2 --pitch-range 1.3 --seed 7` |
+| 単語の読みとアクセントを決める | `--word "深津=フカ'ツ"`(何度でも書ける)。ファイルなら `--dictionary words.tsv` |
+| 読みをカナで書く | `--kana "ハ'シオ/モッテ_ハシ'オ/ワタル"` |
+| 読みを音素で書く | `--phones "<bos> ko1 N2 ni2 chi2 wa2 _ <eos>"` |
+| 記号ごとの長さを変える | 表示された長さを直して `--durations "11 11 2 ..."` |
+| 読みだけを調べる | `./chibi read <モデルのフォルダ> "文"` |
+
+## 中身
+
+| ファイル | 内容 |
+| --- | --- |
+| `speaker.blood`、`sentences.blood` | 文章を文に分けて読み、音声をつなげる |
+| `reader.blood` | 読みのモデル chibi-yomi |
+| `words.blood`、`kana.blood`、`unicode.blood` | 辞書と登録した単語、カナから音素と高さへの変換、NFKC(標準ライブラリにないので、`make-unicode.py` で作った表を使う) |
+| `tokens.blood`、`model.blood` | 母音の無声化と、声のモデル chibi-tts |
+| `transformer.blood`、`matrix.blood`、`math.blood` | 2 つのモデルで使う Transformer の部品、行列の掛け算、exp や sin |
+| `vocoder.blood`、`fft.blood`、`noise.blood`、`wav.blood` | 特徴から波形を作る |
+| `weights.blood` | GGUF の重み(int4、int8、float16、float32)を読む |
+| `check.blood`、`main.blood` | 本家との照合と、コマンド |
+
+## 本家との照合
+
+`./chibi check <モデルのフォルダ> <reference のフォルダ>` で、本家の PyTorch 版の途中の数値と比べる。
+
+| | 長さの一致 | hidden | prosody | f0 | acoustic | 音声の SNR |
+| --- | --- | --- | --- | --- | --- | --- |
+| 32 ビット小数(`--exact`) | 133 / 133 | 0.00001 未満 | 0.00001 | 0.0003 Hz | 0.00001 | 58〜102 dB |
+| 8 ビットに丸める(既定) | 131 / 133 | 0.053 | 0.14 | 3.2 Hz | 0.29 | 比べない |
+| 本家の chibi-runtime(8 ビットに丸める) | 132 / 133 | 0.057 | 0.17 | 4.0 Hz | 0.43 | 比べない |
+
+読みは、本家の PyTorch 版(重みは同じ int4 を広げたもの)と比べた。
+
+- 32 ビット小数では、[chibi-tts のコーパス](https://github.com/simulacra-inc/chibi-tts/tree/main/src/chibi_tts/corpus) の 17,575 文すべてで、カナ、アクセント、伸ばす音、音素が一致した。本家の照合用の例(登録した単語 15 件と、記号や英単語の多い 31 文)と、でたらめな文字列 300 個も一致した。
+- 8 ビットに丸めると、17,575 文のうち 17,494 文(99.5%)で声のモデルに渡す読みが一致した。
+
+本家の chibi-runtime も 8 ビットに丸めるので、同じように少しずれる。
+
+## 速さ
+
+`./chibi bench <モデルのフォルダ> <bench.tsv>` で測る。条件は [chibi-tts-bench](../chibi-tts-bench) を参照。
+
+Intel Xeon 2.10 GHz(AVX512 VNNI あり)、1 スレッド、15 文(音声 55.9 秒)。4 つを交互に 3 周動かした値の中央値。クラウドの仮想マシンで、同じプログラムでも 4 割ほど揺れる。
+
+| | 声のモデル | 読みのモデル |
+| --- | --- | --- |
+| 本家の chibi-runtime(WebAssembly、relaxed SIMD、Node.js 22) | 2,143 ms(26 倍速) | 442 ms |
+| この実装(8 ビットに丸める、`BLOOD_CPU=sapphirerapids`) | 451 ms(124 倍速) | 58 ms |
+| この実装(32 ビット小数、`BLOOD_CPU=sapphirerapids`) | 809 ms(69 倍速) | 172 ms |
+| この実装(32 ビット小数、既定の x86-64-v3) | 895 ms(62 倍速) | 242 ms |
+
+chibi-runtime は WebAssembly で動くブラウザ向けの実装で、AVX512 を使えない。言語だけの差ではない。本家の PyTorch 版(32 ビット小数、1 スレッド)の声のモデルは、同じ種類の計測で 1,046 ms だった(交互には測っていない)。
+
+速くするために効いたこと:
+
+- 入力の行を先に決まった長さで切り出しておく。Blood は添字をいつも確かめるが、こうすると掛け算のいちばん内側のループから確認が消える(声のモデルが 4 割ほど速くなった)。
+- 注意機構の掛け算も整数にする。スコアは 16 ビットに丸め、上位と下位の 8 ビットに分けて掛けるので、小さなスコアを失わずに VNNI 命令を使える(2 割ほど)。
+- FFT は 8 本を横に並べ、1 回で 16 フレーム進める。
+
+## 本家にあって、ここにないもの
+
+- 学習、評価、声の追加(`train`、`evaluate`、`add-voice` など)
+- ブラウザで動かすための部品(WebAssembly)と、モデルの自動ダウンロード
+- 別の読みの道具 Haqumei の出力を受け取る変換
+
+## もとにしたもの
+
+計算の内容、読みと無声化の規則、単位の表、乱数の作り方は、[chibi-tts](https://github.com/simulacra-inc/chibi-tts)、[chibi-yomi](https://github.com/simulacra-inc/chibi-yomi)、[chibi-runtime](https://github.com/simulacra-inc/chibi-runtime)(いずれも Simulacra、Apache-2.0)に合わせている。モデルも Apache-2.0。

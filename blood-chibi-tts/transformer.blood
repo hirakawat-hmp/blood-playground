@@ -65,72 +65,85 @@ priv fn Rotary.new(rows: u64, width: u64) -> Rotary {
     Rotary { cos: move cos, sin: move sin }
 }
 
-/// 自己注意。スコアは何行かずつ作って使い切るので、[rows, rows] の表は持たない
+/// 何も回さない
+fn Rotary.still(rows: u64, width: u64) -> Rotary {
+    Rotary { cos: Vec.filled<f32>(rows * width / 2, 1.0f32), sin: Vec.filled<f32>(rows * width / 2, 0.0f32) }
+}
+
 priv fn attention(b: Block, x: [f32], rows: u64, c: Config, table: Rotary) -> Vec<f32> {
     let qkv = b.qkv.apply(x, rows)
-    let mixed = Vec.filled<f32>(rows * c.channels, 0.0f32)
-    let width = c.channels / c.heads
-    for h in 0..c.heads {
-        let from = Head { qkv: qkv.view_of(), rows, width, stride: 3 * c.channels, q: h * width, k: c.channels + h * width, v: 2 * c.channels + h * width }
-        match b.qkv.kernel {
-            .Exact(_) => exact_head(from, table, mut mixed[h * width..], c.channels)
-            .Rounded(_) => rounded_head(from, table, mut mixed[h * width..], c.channels)
-        }
-    }
+    let stride = 3 * c.channels
+    let mixed = attend(qkv, stride, rows, qkv[c.channels..], stride, rows, c.channels, c.heads, b.qkv.kernel is .Rounded(_), table)
     b.out.apply(mixed, rows)
 }
 
-/// 1 つのヘッドの入力。q、k、v は、qkv の行の中での位置
-priv struct Head { qkv: view [f32], rows: u64, width: u64, stride: u64, q: u64, k: u64, v: u64 }
+/// q [rows, channels] から kv [steps, (k, v) * channels] への注意。q と kv の行は、それぞれの stride おきに並ぶ。
+/// スコアは何行かずつ作って使い切るので、[rows, steps] の表は持たない
+fn attend(q: [f32], q_stride: u64, rows: u64, kv: [f32], kv_stride: u64, steps: u64, channels: u64, heads: u64, rounded: bool, table: Rotary) -> Vec<f32> {
+    let out = Vec.filled<f32>(rows * channels, 0.0f32)
+    let width = channels / heads
+    for h in 0..heads {
+        let at = h * width
+        let head = Head { q: q[at..], q_stride, rows, kv: kv[at..], kv_stride, steps, width, to_v: channels }
+        if rounded { rounded_head(head, table, mut out[at..], channels) } else { exact_head(head, table, mut out[at..], channels) }
+    }
+    out
+}
+
+/// 1 つのヘッドの入力。kv の行の中で、k の to_v 個後ろに v がある
+@derive(Copy)
+priv struct Head { q: view [f32], q_stride: u64, rows: u64, kv: view [f32], kv_stride: u64, steps: u64, width: u64, to_v: u64 }
 
 priv fn exact_head(f: Head, table: Rotary, mut out: [f32], out_stride: u64) {
-    let (rows, width) = (f.rows, f.width)
+    let (rows, steps, width) = (f.rows, f.steps, f.width)
     let q = Vec.filled<f32>(rows * width, 0.0f32)
     let key = Vec.filled<f32>(width, 0.0f32)
-    let keys = Panels.empty(width, rows)
-    let values = Panels.empty(rows, width)
-    let scores = Vec.filled<f32>(6 * rows, 0.0f32)
-    for t in 0..rows {
-        table.rotate(f.qkv[t * f.stride + f.q..], t, mut q[t * width..(t + 1) * width])
-        table.rotate(f.qkv[t * f.stride + f.k..], t, mut key)
+    let keys = Panels.empty(width, steps)
+    let values = Panels.empty(steps, width)
+    let scores = Vec.filled<f32>(6 * steps, 0.0f32)
+    for t in 0..rows { table.rotate(f.q[t * f.q_stride..], t, mut q[t * width..(t + 1) * width]) }
+    for t in 0..steps {
+        let row = f.kv[t * f.kv_stride..]
+        table.rotate(row, t, mut key)
         for i in 0..width {
             keys.values[(t / 16 * width + i) * 16 + t % 16] = key[i]
-            values.values[(i / 16 * rows + t) * 16 + i % 16] = f.qkv[t * f.stride + f.v + i]
+            values.values[(i / 16 * steps + t) * 16 + i % 16] = row[f.to_v + i]
         }
     }
     let r = 0u64
     while r < rows {
         let n = std.num.min(6u64, rows - r)
-        keys.multiply(q[r * width..], width, n, mut scores, rows)
-        for k in 0..n { softmax(mut scores[k * rows..(k + 1) * rows], 1.0f32 / std.f32.sqrt(width.to_f32())) }
-        values.multiply(scores, rows, n, mut out[r * out_stride..], out_stride)
+        keys.multiply(q[r * width..], width, n, mut scores, steps)
+        for k in 0..n { softmax(mut scores[k * steps..(k + 1) * steps], 1.0f32 / std.f32.sqrt(width.to_f32())) }
+        values.multiply(scores, steps, n, mut out[r * out_stride..], out_stride)
         r = r + n
     }
 }
 
 /// q · k と、スコア · v を整数で計算する。スコアは 16 ビットに丸め、上位と下位の 8 ビットを別の行として掛ける
 priv fn rounded_head(f: Head, table: Rotary, mut out: [f32], out_stride: u64) {
-    let (rows, width) = (f.rows, f.width)
+    let (rows, steps, width) = (f.rows, f.steps, f.width)
     let scale = 1.0f32 / std.f32.sqrt(width.to_f32())
     let q = Vec.filled<f32>(rows * width, 0.0f32)
     let key = Vec.filled<f32>(width, 0.0f32)
-    let keys = Rounded.empty(width, (rows + 31) / 32 * 32)
-    for t in 0..rows {
-        table.rotate(f.qkv[t * f.stride + f.q..], t, mut q[t * width..(t + 1) * width])
-        table.rotate(f.qkv[t * f.stride + f.k..], t, mut key)
+    let keys = Rounded.empty(width, (steps + 31) / 32 * 32)
+    for t in 0..rows { table.rotate(f.q[t * f.q_stride..], t, mut q[t * width..(t + 1) * width]) }
+    for t in 0..steps {
+        table.rotate(f.kv[t * f.kv_stride..], t, mut key)
         keys.set(t, key)
     }
-    let steps = (rows + 3) / 4 * 4
-    let values = Rounded.empty(steps, (width + 31) / 32 * 32)
-    let column = Vec.filled<f32>(steps, 0.0f32)
+    // 整数の計算は、入力の数が 4 の倍数でないとできない
+    let padded = (steps + 3) / 4 * 4
+    let values = Rounded.empty(padded, (width + 31) / 32 * 32)
+    let column = Vec.filled<f32>(padded, 0.0f32)
     for i in 0..width {
-        for t in 0..rows { column[t] = f.qkv[t * f.stride + f.v + i] }
+        for t in 0..steps { column[t] = f.kv[t * f.kv_stride + f.to_v + i] }
         values.set(i, column)
     }
     let none = Vec.filled<f32>(keys.outputs, 0.0f32)
     let scores = Vec.filled<f32>(6 * keys.outputs, 0.0f32)
-    let bytes = Vec.filled<u8>(6 * steps, 0u8)
-    let whole = Vec.filled<u32>(rows, 0u32)
+    let bytes = Vec.filled<u8>(6 * padded, 0u8)
+    let whole = Vec.filled<u32>(steps, 0u32)
     let shares = [0.0f32; 3]
     let sums = [0i32; 192]
     let r = 0u64
@@ -142,10 +155,10 @@ priv fn rounded_head(f: Head, table: Rotary, mut out: [f32], out_stride: u64) {
             let count = std.num.min(3u64, n - part * 3)
             for k in 0..count {
                 let from = (part * 3 + k) * keys.outputs
-                shares[k] = softmax_whole(scores[from..from + rows], scale, mut whole)
-                let at = 2 * k * steps
-                byte_of(whole, 8u32, mut bytes[at..at + rows])
-                byte_of(whole, 0u32, mut bytes[at + steps..at + steps + rows])
+                shares[k] = softmax_whole(scores[from..from + steps], scale, mut whole)
+                let at = 2 * k * padded
+                byte_of(whole, 8u32, mut bytes[at..at + steps])
+                byte_of(whole, 0u32, mut bytes[at + padded..at + padded + steps])
             }
             for b in 0..values.outputs / 32 {
                 let used = std.num.min(32u64, width - b * 32)

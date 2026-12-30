@@ -35,15 +35,16 @@ fn compare(m: Model, folder: str) -> str needs { std.sys.Fs } fails { std.sys.Io
         let meta: Meta = std.json.decode(std.sys.Fs.read_text("$at/meta.json")?)?
         let ids = npy("$at/ids.npy")?.ints
         let stress = npy("$at/stress.npy")?.ints
-        let given = Given { durations: npy("$at/durations.npy")?.ints, noise: npy("$at/noise.npy")?.floats }
+        let durations = npy("$at/durations.npy")?.ints
+        let given = Given { noise: npy("$at/noise.npy")?.floats }
         if std.sys.Fs.exists("$at/phase_white.npy")? { given.phase_white = npy("$at/phase_white.npy")?.floats }
         let s = m.speak_given(ids, stress, Options {
             voice: meta.voice_index, speed: meta.speed.to_f32(), pitch_shift: meta.pitch_shift.to_f32(),
-            pitch_range: meta.pitch_range.to_f32(), seed: meta.seed.to_u32(),
+            pitch_range: meta.pitch_range.to_f32(), seed: meta.seed.to_u32(), durations: durations.clone(),
         }, given)?
         let same = 0u64
         for t in 0..ids.len() {
-            if s.own_durations[t] == given.durations[t] { same = same + 1 }
+            if s.own_durations[t] == durations[t] { same = same + 1 }
         }
         let audio = npy("$at/audio.npy")?.floats
         let signal = 0.0f64

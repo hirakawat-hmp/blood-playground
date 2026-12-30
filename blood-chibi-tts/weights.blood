@@ -11,7 +11,9 @@ struct File {
 }
 
 const F32: u32 = 0u32
+const F16: u32 = 1u32
 const Q4_1: u32 = 3u32
+const Q8_0: u32 = 8u32
 
 fn File.open(path: str) -> File needs { std.sys.Fs } fails { std.sys.IoError, BadModel } {
     let bytes = std.sys.Fs.read(path)?
@@ -65,7 +67,12 @@ fn File.tensor(f: File, name: str, count: u64) -> Vec<f32> fails { BadModel } {
     let size = t.dims[0] * t.dims[1] * t.dims[2] * t.dims[3]
     if size != count { fail BadModel { why: "$name の値は $size 個で、$count 個ではありません" } }
     if t.elem_type == F32 { return floats(raw) }
-    if t.elem_type != Q4_1 { fail BadModel { why: "$name は対応していない形式です(int4 のファイルを使ってください)" } }
+    if t.elem_type == F16 { return [half(raw, 2 * i) for i in 0..raw.len() / 2] }
+    if t.elem_type == Q8_0 {
+        // 34 バイトに 32 個。float16 の刻みと、符号付き 8 ビットの値
+        return [raw[i / 32 * 34 + 2 + i % 32].to_i8().to_f32() * half(raw, i / 32 * 34) for i in 0..raw.len() / 34 * 32]
+    }
+    if t.elem_type != Q4_1 { fail BadModel { why: "$name は対応していない形式です" } }
     // 20 バイトに 32 個。float16 の刻みと最小値、続いて 4 ビットの値で、前の 16 個が下位、後の 16 個が上位
     let out = Vec.with_capacity<f32>(count)
     for b in 0..raw.len() / 20 {
