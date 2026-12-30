@@ -1,5 +1,8 @@
 //! カナの読みを、声のモデルに渡す読み(レイヤー 1)にする。
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 use crate::text::{BOS, EOS, VOWELS};
 use crate::{Error, Utterance};
 
@@ -26,8 +29,9 @@ const KANA: &str = "\
 
 /// カナ 1 拍の音素。ー は前の拍で決まるので、ここにはない。
 fn phones(mora: &str) -> Option<Vec<&'static str>> {
-    let mut table = KANA.split_whitespace().filter_map(|entry| entry.split_once(':'));
-    table.find(|(kana, _)| *kana == mora).map(|(_, phones)| phones.split(',').collect())
+    static TABLE: LazyLock<HashMap<&str, &str>> =
+        LazyLock::new(|| KANA.split_whitespace().filter_map(|entry| entry.split_once(':')).collect());
+    TABLE.get(mora).map(|phones| phones.split(',').collect())
 }
 
 /// カナを拍に分ける。ー、ッ、ンも 1 拍になる。

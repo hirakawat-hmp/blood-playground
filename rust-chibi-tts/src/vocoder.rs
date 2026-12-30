@@ -43,6 +43,7 @@ impl Filter {
             .collect();
         let mut sum = vec![0f32; (frames + 1) * hop + size];
         let (mut re, mut im) = (vec![0f32; size], vec![0f32; size]);
+        let (mut gains, mut angles) = (vec![0f32; half + 1], vec![0f32; half + 1]);
         let mut spectra = [(); 2].map(|()| (vec![0f32; half + 1], vec![0f32; half + 1]));
         for f in (0..frames).step_by(2) {
             for (j, (out_re, out_im)) in spectra.iter_mut().enumerate() {
@@ -59,15 +60,19 @@ impl Filter {
                 im.fill(0.0);
                 cepstrum(f, &mut im);
                 self.fft.forward(&mut re, &mut im);
-                let phase = phase(f);
+                // 先に並べ替えだけをして、重い計算の繰り返しを SIMD にする
                 for k in 0..=half {
                     let m = (size - k) % size;
-                    let (a, b) = ((re[k] + re[m]) * 0.5, (im[k] - im[m]) * 0.5);
-                    let (gain, angle) = ((im[k] + im[m]) * 0.5, (re[m] - re[k]) * 0.5);
+                    out_re[k] = (re[k] + re[m]) * 0.5;
+                    out_im[k] = (im[k] - im[m]) * 0.5;
+                    gains[k] = (im[k] + im[m]) * 0.5;
+                    angles[k] = (re[m] - re[k]) * 0.5;
+                }
+                crate::nn::add(&mut angles, phase(f));
+                for (((a, b), gain), angle) in out_re.iter_mut().zip(&mut *out_im).zip(&gains).zip(&angles) {
                     let gain = exp(gain.clamp(-14.0, 6.0));
-                    let (sin, cos) = sin_cos(angle + phase.get(k).copied().unwrap_or(0.0));
-                    out_re[k] = gain * (a * cos - b * sin);
-                    out_im[k] = gain * (a * sin + b * cos);
+                    let (sin, cos) = sin_cos(*angle);
+                    (*a, *b) = (gain * (*a * cos - *b * sin), gain * (*a * sin + *b * cos));
                 }
                 // 実数の波形では、両端の周波数に虚部がない
                 (out_im[0], out_im[half]) = (0.0, 0.0);

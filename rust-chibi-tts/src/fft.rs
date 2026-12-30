@@ -4,13 +4,13 @@ use std::f64::consts::PI;
 
 pub struct Fft {
     reversed: Vec<usize>,
-    /// 段ごとの回転 (cos, sin)。
+    /// 3 段目からの、段ごとの回転 (cos, sin)。
     stages: Vec<(Vec<f32>, Vec<f32>)>,
 }
 
 impl Fft {
     pub fn new(size: usize) -> Self {
-        assert!(size.is_power_of_two() && size >= 2);
+        assert!(size.is_power_of_two() && size >= 4);
         let bits = size.trailing_zeros();
         let stage = |half: usize| {
             let angle = move |k: usize| -PI * k as f64 / half as f64;
@@ -19,7 +19,7 @@ impl Fft {
         };
         Fft {
             reversed: (0..size).map(|i| i.reverse_bits() >> (usize::BITS - bits)).collect(),
-            stages: (0..bits).map(|b| stage(1 << b)).collect(),
+            stages: (2..bits).map(|b| stage(1 << b)).collect(),
         }
     }
 
@@ -35,6 +35,14 @@ impl Fft {
                 re.swap(i, j);
                 im.swap(i, j);
             }
+        }
+        // 最初の 2 段は掛け算が要らないので、4 個ずつまとめて計算する
+        for (re, im) in re.as_chunks_mut::<4>().0.iter_mut().zip(im.as_chunks_mut::<4>().0) {
+            let ([a, b, c, d], [e, f, g, h]) = (*re, *im);
+            let ((r0, r1, r2, r3), (i0, i1, i2, i3)) =
+                ((a + b, a - b, c + d, c - d), (e + f, e - f, g + h, g - h));
+            *re = [r0 + r2, r1 + i3, r0 - r2, r1 - i3];
+            *im = [i0 + i2, i1 - r3, i0 - i2, i1 + r3];
         }
         for (cos, sin) in &self.stages {
             let half = cos.len();
