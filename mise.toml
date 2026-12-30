@@ -1,0 +1,6 @@
+# mise のレジストリに blood が入ったのは 2026.12.17
+min_version = "2026.12.17"
+
+[tools]
+# Blood は 1.0 まで互換性がないので、latest にせず版を固定する
+blood = "0.0.27"
