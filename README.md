@@ -1,6 +1,25 @@
+<p align="center">
+  <img src="assets/header.svg" alt="Blood / Rust playground" width="100%">
+</p>
+
 # blood-playground
 
-[Blood](https://github.com/anomalyco/blood) と [Rust](https://www.rust-lang.org/) で書いたプロトタイプ置き場。1 ディレクトリ = 1 プロトタイプ(独立したパッケージ)。同じものを両方の言語で作るときは、`blood-chibi-tts` と `rust-chibi-tts` のように言語名を頭に付ける。
+[Blood](https://github.com/anomalyco/blood) と [Rust](https://www.rust-lang.org/) で書いたプロトタイプ置き場。
+
+> [!NOTE]
+> ここはあくまでプレイグラウンド。プロダクトにするときは、[別のリポジトリに切り出す](#プロダクトにするとき)。
+
+## プロトタイプ
+
+| ディレクトリ | 言語 | 内容 |
+| --- | --- | --- |
+| [blood-chibi-tts](blood-chibi-tts) | Blood | 日本語音声合成モデル [chibi-tts](https://github.com/simulacra-inc/chibi-tts) の推論を一から書いたもの |
+| [rust-chibi-tts](rust-chibi-tts) | Rust | 同じものの Rust 版 |
+| [chibi-tts-bench](chibi-tts-bench) | Python など | 上の 2 つを本家と照合、計測する道具 |
+
+## 構成
+
+1 ディレクトリ = 1 プロトタイプ(独立したパッケージ)。同じものを両方の言語で作るときは、`blood-chibi-tts` と `rust-chibi-tts` のように言語名を頭に付ける。
 
 ```
 .
@@ -62,9 +81,23 @@ cargo run
 - `Cargo.lock` もコミットする。CI は `--locked` で動くので、ないと失敗する。
 - クレートを分けたいときは、そのディレクトリの中でワークスペースにする。リポジトリのルートには `Cargo.toml` を置かない。
 
+どちらの言語でも、追加したら上の[プロトタイプ](#プロトタイプ)の表に 1 行足す。
+
 ### 確かめる
 
 PR を作ると、変更したプロトタイプだけが CI で確かめられる。手元では `mise run test:changed` で同じことができる。進め方は [運用ルール](CONTRIBUTING.md) を参照。
+
+## プロダクトにするとき
+
+このリポジトリの中では育てず、別のリポジトリに切り出す。リポジトリのルートで次を実行すると、そのディレクトリの履歴だけを持つブランチができる。
+
+```sh
+git subtree split --prefix=my-app -b my-app-split
+git push <新しいリポジトリの URL> my-app-split:main
+```
+
+- ルートの `mise.toml` に書いた Blood や Rust の版は付いてこない。新しいリポジトリの `mise.toml` に書く。Rust なら `rustfmt.toml` もコピーする。
+- CI も付いてこないので、新しいリポジトリで用意する。
 
 ## ディレクトリごとに版やツールを変える
 
