@@ -8,3 +8,5 @@ publish = false
 [dependencies]
 unicode-normalization = "0.1.26"
 unicode-general-category = "1"
+pollster = "0.4"
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "metal", "vulkan", "dx12"] }

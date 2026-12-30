@@ -1,4 +1,4 @@
-//! 日本語音声合成モデル Irodori-TTS v5 の、CPU で動く推論エンジン。
+//! 日本語音声合成モデル Irodori-TTS v5 の、推論エンジン。CPU だけで動き、GPU も使える。
 
 mod attention;
 mod audio;
@@ -8,6 +8,7 @@ mod dit;
 mod duration;
 mod error;
 mod gguf;
+mod gpu;
 mod kernels;
 mod latent;
 mod linear;
@@ -30,6 +31,7 @@ use codec::{Decoder, Encoder, HOP, LATENT};
 use dit::{Context, ContextWeights, Dit};
 use duration::Duration;
 use gguf::Gguf;
+use gpu::Gpu;
 use latent::LatentEncoder;
 use load::Loader;
 use pool::Pool;
@@ -147,6 +149,8 @@ struct Speaker {
 pub struct Engine {
     file: Gguf,
     pool: Pool,
+    /// あれば、本体と波形の変換をここで計算する。
+    gpu: Option<Gpu>,
     precision: Precision,
     tokenizer: Tokenizer,
     text: Backbone,
@@ -182,7 +186,28 @@ pub fn default_threads() -> usize {
 }
 
 impl Engine {
+    /// CPU だけで動かす。
     pub fn open(model: &Path, precision: Precision, threads: usize) -> Result<Self, Error> {
+        Self::open_with(model, precision, threads, None)
+    }
+
+    /// 時間のかかる本体と波形の変換を、GPU で動かす。どちらも 32 ビット小数で計算し、`precision` は、CPU に残る
+    /// 部分(文章や声の特徴を読むモデル)の計算だけを決める。
+    pub fn open_on_gpu(model: &Path, precision: Precision, threads: usize) -> Result<Self, Error> {
+        Self::open_with(model, precision, threads, Some(Gpu::open()?))
+    }
+
+    /// 使っている GPU の名前。
+    pub fn gpu(&self) -> Option<&str> {
+        self.gpu.as_ref().map(|gpu| &gpu.name[..])
+    }
+
+    fn open_with(
+        model: &Path,
+        precision: Precision,
+        threads: usize,
+        gpu: Option<Gpu>,
+    ) -> Result<Self, Error> {
         let file = Gguf::open(model)?;
         file.require("general.architecture", "irodori-tts")?;
         file.require("irodori-tts.text.backbone", "modernbert")?;
@@ -199,8 +224,8 @@ impl Engine {
             projector: Projector::load(&l.exact(), "text")?,
             text_context: ContextWeights::load(&l, "text")?,
             duration: Duration::load(&l)?,
-            dit: Dit::load(&l)?,
-            decoder: Decoder::load(&l)?,
+            dit: Dit::load(&l, gpu.as_ref())?,
+            decoder: Decoder::load(&l, gpu.as_ref())?,
             codec: None,
             speaker: None,
             style: None,
@@ -209,6 +234,7 @@ impl Engine {
             precision,
             file,
             pool,
+            gpu,
         })
     }
 
@@ -221,7 +247,11 @@ impl Engine {
         let mut audio = audio.resample(SAMPLE_RATE);
         audio.normalize(-16.0);
         let l = Loader { file: &self.file, pool: &self.pool, exact: self.precision == Precision::Exact };
-        ready(&mut self.codec, || Encoder::load(&l))?.run(&self.pool, &audio.samples)
+        ready(&mut self.codec, || Encoder::load(&l, self.gpu.as_ref()))?.run(
+            &self.pool,
+            self.gpu.as_ref(),
+            &audio.samples,
+        )
     }
 
     /// 参照の音声から声を作る。いくつか渡すと、つなげて 1 つの声にする。合わせて 120 秒までを使う。
@@ -328,7 +358,8 @@ impl Engine {
             let mut all = history;
             let from = all.len() / LATENT;
             all.extend_from_slice(&latent);
-            let mut audio = self.decoder.run(&self.pool, &all, from, from + keep.div_ceil(HOP));
+            let mut audio =
+                self.decoder.run(&self.pool, self.gpu.as_ref(), &all, from, from + keep.div_ceil(HOP))?;
             audio.truncate(keep);
             trace("audio", &audio);
             speech.audio.samples.extend(audio);
@@ -488,13 +519,13 @@ impl Engine {
             history = latent[from.saturating_sub(near) * LATENT..].to_vec();
         }
         let contexts: Vec<&Context> = contexts.iter().chain(voice.map(|v| &v.context)).collect();
-        let keys = self.dit.pack(&self.pool, &contexts);
+        let keys = self.dit.pack(&self.pool, self.gpu.as_ref(), &contexts);
         let noise = noise::normal(options.seed, plan.frames * LATENT);
         let step = |x: &[f32], v: &[f32]| {
             trace("x", x);
             trace("v", v);
         };
-        let latent = self.dit.sample(&l, noise, from, &keys, options.steps, step)?;
+        let latent = self.dit.sample(&l, self.gpu.as_ref(), noise, from, &keys, options.steps, step)?;
         trace("latent", &latent);
         timing.sample += start.elapsed();
         Ok((latent, history))
