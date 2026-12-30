@@ -31,7 +31,7 @@ BLOOD_CPU=native blood build --release -o chibi
 
 | ファイル | 内容 |
 | --- | --- |
-| `speaker.blood`、`sentences.blood` | 文章を文に分けて読み、音声をつなげる |
+| `speaker.blood`、`sentences.blood` | 文章を文に分け、文ごとに並列で読んで話す |
 | `reader.blood` | 読みのモデル chibi-yomi |
 | `words.blood`、`kana.blood`、`unicode.blood` | 辞書と登録した単語、カナから音素と高さへの変換、NFKC(標準ライブラリにないので、`make-unicode.py` で作った表を使う) |
 | `tokens.blood`、`model.blood` | 母音の無声化と、声のモデル chibi-tts |
@@ -82,6 +82,14 @@ Intel Xeon 2.10 GHz(AVX512 VNNI あり)、1 スレッド、15 文(音声 55.9 �
 | この実装(`BLOOD_CPU=sapphirerapids`) | 8 ビットに丸める | 84 ms | 31 MiB |
 
 「読み込む前」は、Python と PyTorch、または Node.js の本体の分。PyTorch は `uv.lock` のとおりの GPU 対応版で、GPU 用のライブラリも含む。PyTorch 版は公開の 32 ビット小数の重み、ほかは int4 の重みを使う。chibi-runtime は WebAssembly で動くブラウザ向けの実装で、AVX512 を使えない(Node.js 22 で計測)。PyTorch は AVX512 を使う。
+
+文章は、文ごとに並列で処理する。同じ 15 文を 1 つの文章として渡し、読みから音声まで作る時間は次のとおり(8 ビットに丸める、4 vCPU)。並列数は CPU の数で決まり、環境変数 `BLOOD_THREADS` で変えられる。何並列でも、できる音声は同じ。
+
+| 並列数 | 時間 | 最大メモリ |
+| --- | --- | --- |
+| 1 | 427 ms | 45 MiB |
+| 2 | 226 ms | 51 MiB |
+| 4 | 151 ms(370 倍速) | 56 MiB |
 
 速くするために効いたこと:
 
